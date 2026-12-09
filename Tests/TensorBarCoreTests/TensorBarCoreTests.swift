@@ -172,6 +172,153 @@ struct GPUStoreTests {
         #expect(store.totalGPUCount == 0)
         #expect(store.menuBarText == "--")
     }
+
+    @Test("Drops older overlapping refresh result even if it finishes after a newer request")
+    func dropsOlderOverlappingRefreshResult() async {
+        let suiteName = "tensorbar.tests.overlap.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let callCounter = LockedCounter()
+        let releaseFirstRequest = AsyncGate()
+
+        let collector = MockCollector { _ in
+            let call = callCounter.next()
+            if call == 1 {
+                // Simulate a slow older request that ignores cancellation and resolves late
+                await releaseFirstRequest.wait()
+                return GPUCollectionResult(
+                    gpus: [
+                        GPUInfo(index: 0, uuid: "GPU-old", name: "RTX 4090", utilizationPercent: 99, memoryUsedMiB: 24000, memoryTotalMiB: 24564)
+                    ],
+                    latencyMs: 3000
+                )
+            } else {
+                // Newer fast request resolves immediately
+                return GPUCollectionResult(
+                    gpus: [
+                        GPUInfo(index: 0, uuid: "GPU-new", name: "RTX 4090", utilizationPercent: 0, memoryUsedMiB: 100, memoryTotalMiB: 24564)
+                    ],
+                    latencyMs: 120
+                )
+            }
+        }
+
+        let store = GPUStore(
+            collector: collector,
+            userDefaults: defaults,
+            sshHostsProvider: { ["nct4090"] }
+        )
+        let serverID = store.servers[0].id
+
+        let slowTask = Task { await store.refreshAll() }
+        // Yield so call 1 enters the collector
+        try? await Task.sleep(for: .milliseconds(30))
+
+        // Newer targeted refresh finishes first
+        await store.refresh(serverID: serverID)
+        #expect(store.snapshots[0].gpus.first?.uuid == "GPU-new")
+        #expect(store.snapshots[0].gpus.first?.utilizationPercent == 0)
+
+        // Now release the older slow request and let it complete
+        await releaseFirstRequest.open()
+        await slowTask.value
+
+        // Newer state must NOT be overwritten by the older request
+        #expect(store.snapshots[0].gpus.first?.uuid == "GPU-new")
+        #expect(store.snapshots[0].gpus.first?.utilizationPercent == 0)
+        #expect(store.freeGPUCount == 1)
+    }
+
+    @Test("Publishes fast server immediately without waiting for slow server in refreshAll")
+    func publishesFastServerImmediately() async {
+        let suiteName = "tensorbar.tests.immediate.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let releaseSlowServer = AsyncGate()
+        let fastDone = AsyncGate()
+
+        let collector = MockCollector { server in
+            if server.sshHost == "slow-host" {
+                await releaseSlowServer.wait()
+                return GPUCollectionResult(
+                    gpus: [
+                        GPUInfo(index: 0, uuid: "GPU-slow", name: "A100", utilizationPercent: 50, memoryUsedMiB: 40000, memoryTotalMiB: 81920)
+                    ],
+                    latencyMs: 2000
+                )
+            } else {
+                let result = GPUCollectionResult(
+                    gpus: [
+                        GPUInfo(index: 0, uuid: "GPU-fast", name: "RTX 4090", utilizationPercent: 1, memoryUsedMiB: 100, memoryTotalMiB: 24564)
+                    ],
+                    latencyMs: 80
+                )
+                await fastDone.open()
+                return result
+            }
+        }
+
+        let store = GPUStore(
+            collector: collector,
+            userDefaults: defaults,
+            sshHostsProvider: { [] }
+        )
+        store.addServer(name: "fast-host", sshHost: "fast-host")
+        store.addServer(name: "slow-host", sshHost: "slow-host")
+
+        let batchTask = Task { await store.refreshAll() }
+        await fastDone.wait()
+        // Allow MainActor to process fast-host result while slow-host is still blocked
+        try? await Task.sleep(for: .milliseconds(30))
+
+        let fastSnapshot = store.snapshots.first { $0.config.sshHost == "fast-host" }
+        let slowSnapshot = store.snapshots.first { $0.config.sshHost == "slow-host" }
+
+        #expect(fastSnapshot?.state.isConnected == true)
+        #expect(fastSnapshot?.freeCount == 1)
+        #expect(slowSnapshot?.state.isLoading == true)
+
+        await releaseSlowServer.open()
+        await batchTask.value
+
+        let slowAfter = store.snapshots.first { $0.config.sshHost == "slow-host" }
+        #expect(slowAfter?.state.isConnected == true)
+    }
+}
+
+private final class LockedCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+
+    func next() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        count += 1
+        return count
+    }
+}
+
+private actor AsyncGate {
+    private var isOpen = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func wait() async {
+        if isOpen { return }
+        await withCheckedContinuation { continuation in
+            waiters.append(continuation)
+        }
+    }
+
+    func open() {
+        isOpen = true
+        let pending = waiters
+        waiters.removeAll()
+        for waiter in pending {
+            waiter.resume()
+        }
+    }
 }
 
 private final class LockedFlag: @unchecked Sendable {

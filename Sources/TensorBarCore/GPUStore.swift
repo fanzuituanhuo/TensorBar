@@ -24,6 +24,8 @@ public final class GPUStore {
     private let collector: any GPUCollector
     private let userDefaults: UserDefaults
     private var pollingTask: Task<Void, Never>?
+    private var latestRequestGeneration: [UUID: UInt64] = [:]
+    private var inFlightTasks: [UUID: Task<Void, Never>] = [:]
 
     public init(
         collector: any GPUCollector = SSHGPUCollector(),
@@ -130,50 +132,69 @@ public final class GPUStore {
         let targets = servers.filter(\.isEnabled)
         guard !targets.isEmpty else { return }
 
-        isRefreshing = true
-        for target in targets {
-            markLoading(serverID: target.id)
+        let tasks = targets.map { startRefreshTask(for: $0) }
+        for task in tasks {
+            await task.value
         }
-
-        let collector = self.collector
-        let results: [(UUID, Result<GPUCollectionResult, Error>)] = await withTaskGroup(
-            of: (UUID, Result<GPUCollectionResult, Error>).self
-        ) { group in
-            for server in targets {
-                group.addTask {
-                    do {
-                        let result = try await collector.collect(from: server)
-                        return (server.id, .success(result))
-                    } catch {
-                        return (server.id, .failure(error))
-                    }
-                }
-            }
-
-            var collected: [(UUID, Result<GPUCollectionResult, Error>)] = []
-            for await item in group {
-                collected.append(item)
-            }
-            return collected
-        }
-
-        for (id, result) in results {
-            apply(result: result, for: id)
-        }
-
-        isRefreshing = false
     }
 
     public func refresh(serverID: UUID) async {
         guard let server = servers.first(where: { $0.id == serverID }) else { return }
+        let task = startRefreshTask(for: server)
+        await task.value
+    }
+
+    @discardableResult
+    private func startRefreshTask(for server: ServerConfig) -> Task<Void, Never> {
+        let serverID = server.id
+        let generation = nextGeneration(for: serverID)
+
+        inFlightTasks[serverID]?.cancel()
         markLoading(serverID: serverID)
 
-        do {
-            let result = try await collector.collect(from: server)
-            apply(result: .success(result), for: serverID)
-        } catch {
-            apply(result: .failure(error), for: serverID)
+        let collector = self.collector
+        let task = Task { [weak self] in
+            let outcome: Result<GPUCollectionResult, Error>
+            do {
+                let result = try await collector.collect(from: server)
+                outcome = .success(result)
+            } catch is CancellationError {
+                self?.finishInFlight(serverID: serverID, generation: generation)
+                return
+            } catch {
+                outcome = .failure(error)
+            }
+
+            guard let self else { return }
+            defer { self.finishInFlight(serverID: serverID, generation: generation) }
+
+            // Drop stale results from superseded requests or removed/disabled servers.
+            guard self.latestRequestGeneration[serverID] == generation,
+                  let currentServer = self.servers.first(where: { $0.id == serverID }),
+                  currentServer.isEnabled
+            else {
+                return
+            }
+
+            self.apply(result: outcome, for: serverID)
         }
+
+        inFlightTasks[serverID] = task
+        isRefreshing = !inFlightTasks.isEmpty
+        return task
+    }
+
+    private func nextGeneration(for serverID: UUID) -> UInt64 {
+        let next = (latestRequestGeneration[serverID] ?? 0) &+ 1
+        latestRequestGeneration[serverID] = next
+        return next
+    }
+
+    private func finishInFlight(serverID: UUID, generation: UInt64) {
+        if latestRequestGeneration[serverID] == generation {
+            inFlightTasks[serverID] = nil
+        }
+        isRefreshing = !inFlightTasks.isEmpty
     }
 
     // MARK: - Server Management
@@ -200,7 +221,13 @@ public final class GPUStore {
     }
 
     public func removeServer(id: UUID) {
+        _ = nextGeneration(for: id)
+        inFlightTasks[id]?.cancel()
+        inFlightTasks[id] = nil
+        isRefreshing = !inFlightTasks.isEmpty
+
         servers.removeAll { $0.id == id }
+        metricHistory[id] = nil
         saveServers()
         syncSnapshotsWithServers()
     }
@@ -215,6 +242,11 @@ public final class GPUStore {
             Task {
                 await refresh(serverID: id)
             }
+        } else {
+            _ = nextGeneration(for: id)
+            inFlightTasks[id]?.cancel()
+            inFlightTasks[id] = nil
+            isRefreshing = !inFlightTasks.isEmpty
         }
     }
 
