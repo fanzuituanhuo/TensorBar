@@ -88,11 +88,12 @@ struct ServerDetailView: View {
                             Button {
                                 onCopy(cmd)
                             } label: {
-                                Label(cmd, systemImage: "doc.on.doc")
-                                    .font(TBTypography.monoCode)
-                                    .foregroundStyle(TBColors.textSecondary)
+                                Label("Copy Free GPUs (\(snapshot.freeCount))", systemImage: "doc.on.doc")
+                                    .font(TBTypography.caption)
+                                    .foregroundStyle(TBColors.available)
                             }
                             .buttonStyle(.plain)
+                            .help(cmd)
                         }
                     }
 

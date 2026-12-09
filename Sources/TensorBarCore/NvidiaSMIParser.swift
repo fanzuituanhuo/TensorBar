@@ -16,7 +16,7 @@ public enum NvidiaSMIParserError: Error, LocalizedError, Equatable, Sendable {
 
 public enum NvidiaSMIParser {
     public static let queryCommand =
-        "nvidia-smi --query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,power.limit --format=csv,noheader,nounits"
+        "nvidia-smi --query-gpu=index,uuid,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,power.limit --format=csv,noheader,nounits"
 
     public static func parse(_ output: String) throws -> [GPUInfo] {
         let trimmed = output.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -34,25 +34,30 @@ public enum NvidiaSMIParser {
             let columns = line.split(separator: ",", omittingEmptySubsequences: false)
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
 
-            // Require at least the 5 core fields: index, name, util, memUsed, memTotal
-            guard columns.count >= 5,
+            let hasUUID = columns.count >= 6 && isGPUUUID(columns[1])
+            let offset = hasUUID ? 1 : 0
+
+            // Require at least the 5 core fields: index, [uuid], name, util, memUsed, memTotal
+            guard columns.count >= 5 + offset,
                   let index = Int(columns[0]),
-                  !columns[1].isEmpty,
-                  let utilization = parseOptionalInt(columns[2]),
-                  let memUsed = parseOptionalInt(columns[3]),
-                  let memTotal = parseOptionalInt(columns[4])
+                  !columns[1 + offset].isEmpty,
+                  let utilization = parseOptionalInt(columns[2 + offset]),
+                  let memUsed = parseOptionalInt(columns[3 + offset]),
+                  let memTotal = parseOptionalInt(columns[4 + offset])
             else {
                 continue
             }
 
-            let temp = columns.count > 5 ? parseOptionalInt(columns[5]) : nil
-            let powerDraw = columns.count > 6 ? parseOptionalDouble(columns[6]) : nil
-            let powerLimit = columns.count > 7 ? parseOptionalDouble(columns[7]) : nil
+            let uuid = hasUUID ? columns[1] : nil
+            let temp = columns.count > 5 + offset ? parseOptionalInt(columns[5 + offset]) : nil
+            let powerDraw = columns.count > 6 + offset ? parseOptionalDouble(columns[6 + offset]) : nil
+            let powerLimit = columns.count > 7 + offset ? parseOptionalDouble(columns[7 + offset]) : nil
 
             gpus.append(
                 GPUInfo(
                     index: index,
-                    name: columns[1],
+                    uuid: uuid,
+                    name: columns[1 + offset],
                     utilizationPercent: utilization,
                     memoryUsedMiB: memUsed,
                     memoryTotalMiB: memTotal,
@@ -68,6 +73,10 @@ public enum NvidiaSMIParser {
         }
 
         return gpus.sorted { $0.index < $1.index }
+    }
+
+    private static func isGPUUUID(_ value: String) -> Bool {
+        value.hasPrefix("GPU-") || value.hasPrefix("MIG-")
     }
 
     private static func parseOptionalInt(_ value: String) -> Int? {

@@ -105,11 +105,11 @@ struct GPUInspectorView: View {
             VStack(spacing: TBSpacing.xs) {
                 actionButton(
                     title: "Copy GPU \(gpu.index) Env",
-                    subtitle: snapshot.isStale ? "Disabled while host is offline" : "CUDA_VISIBLE_DEVICES=\(gpu.index)",
+                    subtitle: snapshot.isStale ? "Disabled while host is offline" : gpu.cudaVisibleDevicesCommand,
                     icon: "doc.on.doc",
                     isDisabled: snapshot.isStale
                 ) {
-                    onCopy("CUDA_VISIBLE_DEVICES=\(gpu.index)")
+                    onCopy(gpu.cudaVisibleDevicesCommand)
                 }
 
                 if let freeCmd = snapshot.cudaVisibleDevicesCommand {

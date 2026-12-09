@@ -170,7 +170,7 @@ struct MenuBarPopoverView: View {
                                 isStale: snapshot.isStale
                             ) {
                                 guard !snapshot.isStale else { return }
-                                copyCommand("CUDA_VISIBLE_DEVICES=\(gpu.index)")
+                                copyCommand(gpu.cudaVisibleDevicesCommand)
                             }
                         }
                     }
@@ -352,7 +352,7 @@ private struct MenuBarGPURow: View {
         .buttonStyle(.plain)
         .disabled(isStale)
         .onHover { isHovering = !isStale && $0 }
-        .help(isStale ? "Host offline — stale reading, copy disabled" : "Click to copy CUDA_VISIBLE_DEVICES=\(gpu.index)")
+        .help(isStale ? "Host offline — stale reading, copy disabled" : "Click to copy \(gpu.cudaVisibleDevicesCommand)")
     }
 }
 

@@ -16,6 +16,7 @@ public enum GPUAvailability: String, Sendable, Equatable, Codable {
 
 public struct GPUInfo: Identifiable, Sendable, Equatable, Codable {
     public let index: Int
+    public let uuid: String?
     public let name: String
     public let utilizationPercent: Int
     public let memoryUsedMiB: Int
@@ -28,6 +29,7 @@ public struct GPUInfo: Identifiable, Sendable, Equatable, Codable {
 
     public init(
         index: Int,
+        uuid: String? = nil,
         name: String,
         utilizationPercent: Int,
         memoryUsedMiB: Int,
@@ -37,6 +39,8 @@ public struct GPUInfo: Identifiable, Sendable, Equatable, Codable {
         powerLimitW: Double? = nil
     ) {
         self.index = index
+        let trimmedUUID = uuid?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.uuid = (trimmedUUID?.isEmpty == false) ? trimmedUUID : nil
         self.name = name
         self.utilizationPercent = utilizationPercent
         self.memoryUsedMiB = memoryUsedMiB
@@ -44,6 +48,15 @@ public struct GPUInfo: Identifiable, Sendable, Equatable, Codable {
         self.temperatureC = temperatureC
         self.powerDrawW = powerDrawW
         self.powerLimitW = powerLimitW
+    }
+
+    /// Stable identifier for CUDA_VISIBLE_DEVICES: prefers GPU UUID to avoid CUDA/NVML index order mismatch.
+    public var cudaDeviceIdentifier: String {
+        uuid ?? String(index)
+    }
+
+    public var cudaVisibleDevicesCommand: String {
+        "CUDA_VISIBLE_DEVICES=\(cudaDeviceIdentifier)"
     }
 
     public var memoryRatio: Double {
@@ -216,9 +229,9 @@ public struct ServerSnapshot: Identifiable, Sendable, Equatable {
 
     public var cudaVisibleDevicesCommand: String? {
         guard !isStale else { return nil }
-        let freeIndices = availableGPUs.map { String($0.index) }
-        guard !freeIndices.isEmpty else { return nil }
-        return "CUDA_VISIBLE_DEVICES=\(freeIndices.joined(separator: ","))"
+        let freeIdentifiers = availableGPUs.map(\.cudaDeviceIdentifier)
+        guard !freeIdentifiers.isEmpty else { return nil }
+        return "CUDA_VISIBLE_DEVICES=\(freeIdentifiers.joined(separator: ","))"
     }
 
     public var totalMemoryUsedGiB: Double {

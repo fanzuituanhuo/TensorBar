@@ -4,19 +4,21 @@ import Testing
 
 @Suite("NvidiaSMIParser & GPUInfo")
 struct NvidiaSMIParserTests {
-    @Test("Parses 8x RTX 4090 CSV output and classifies availability")
+    @Test("Parses 8x RTX 4090 CSV output with UUIDs and classifies availability")
     func parsesMultiGPUOutput() throws {
         let sample = """
-        0, NVIDIA GeForce RTX 4090, 0, 18, 24564, 33, 19.42, 450.00
-        1, NVIDIA GeForce RTX 4090, 98, 22410, 24564, 72, 412.50, 450.00
-        2, NVIDIA GeForce RTX 4090, 25, 4200, 24564, 48, 95.10, 450.00
-        3, NVIDIA GeForce RTX 4090, 2, 512, 24564, 35, 22.00, 450.00
+        0, GPU-11111111-2222-3333-4444-555555555550, NVIDIA GeForce RTX 4090, 0, 18, 24564, 33, 19.42, 450.00
+        1, GPU-11111111-2222-3333-4444-555555555551, NVIDIA GeForce RTX 4090, 98, 22410, 24564, 72, 412.50, 450.00
+        2, GPU-11111111-2222-3333-4444-555555555552, NVIDIA GeForce RTX 4090, 25, 4200, 24564, 48, 95.10, 450.00
+        3, GPU-11111111-2222-3333-4444-555555555553, NVIDIA GeForce RTX 4090, 2, 512, 24564, 35, 22.00, 450.00
         """
 
         let gpus = try NvidiaSMIParser.parse(sample)
         #expect(gpus.count == 4)
 
         #expect(gpus[0].index == 0)
+        #expect(gpus[0].uuid == "GPU-11111111-2222-3333-4444-555555555550")
+        #expect(gpus[0].cudaVisibleDevicesCommand == "CUDA_VISIBLE_DEVICES=GPU-11111111-2222-3333-4444-555555555550")
         #expect(gpus[0].shortName == "RTX 4090")
         #expect(gpus[0].availability == .available)
         #expect(gpus[0].isAvailable == true)
@@ -31,6 +33,7 @@ struct NvidiaSMIParserTests {
 
         #expect(gpus[3].availability == .available)
         #expect(gpus[3].isAvailable == true)
+        #expect(gpus[3].uuid == "GPU-11111111-2222-3333-4444-555555555553")
     }
 
     @Test("Handles N/A fields and SSH banner noise")
@@ -115,9 +118,9 @@ struct GPUStoreTests {
             }
             return GPUCollectionResult(
                 gpus: [
-                    GPUInfo(index: 0, name: "NVIDIA GeForce RTX 4090", utilizationPercent: 0, memoryUsedMiB: 20, memoryTotalMiB: 24564),
-                    GPUInfo(index: 1, name: "NVIDIA GeForce RTX 4090", utilizationPercent: 95, memoryUsedMiB: 20000, memoryTotalMiB: 24564),
-                    GPUInfo(index: 2, name: "NVIDIA GeForce RTX 4090", utilizationPercent: 3, memoryUsedMiB: 400, memoryTotalMiB: 24564)
+                    GPUInfo(index: 0, uuid: "GPU-aaaa-0000", name: "NVIDIA GeForce RTX 4090", utilizationPercent: 0, memoryUsedMiB: 20, memoryTotalMiB: 24564),
+                    GPUInfo(index: 1, uuid: "GPU-bbbb-1111", name: "NVIDIA GeForce RTX 4090", utilizationPercent: 95, memoryUsedMiB: 20000, memoryTotalMiB: 24564),
+                    GPUInfo(index: 2, uuid: "GPU-cccc-2222", name: "NVIDIA GeForce RTX 4090", utilizationPercent: 3, memoryUsedMiB: 400, memoryTotalMiB: 24564)
                 ],
                 latencyMs: 820
             )
@@ -138,7 +141,7 @@ struct GPUStoreTests {
         #expect(store.totalGPUCount == 3)
         #expect(store.freeGPUCount == 2)
         #expect(store.menuBarText == "2/3 GPU")
-        #expect(store.snapshots[0].cudaVisibleDevicesCommand == "CUDA_VISIBLE_DEVICES=0,2")
+        #expect(store.snapshots[0].cudaVisibleDevicesCommand == "CUDA_VISIBLE_DEVICES=GPU-aaaa-0000,GPU-cccc-2222")
 
         let history = store.history(for: store.servers[0].id, gpuIndex: 1, range: .fiveMinutes)
         #expect(history.count == 1)
