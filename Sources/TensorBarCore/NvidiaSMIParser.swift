@@ -1,0 +1,89 @@
+import Foundation
+
+public enum NvidiaSMIParserError: Error, LocalizedError, Equatable, Sendable {
+    case emptyOutput
+    case noValidGPULines
+
+    public var errorDescription: String? {
+        switch self {
+        case .emptyOutput:
+            return "nvidia-smi 未返回任何数据"
+        case .noValidGPULines:
+            return "无法解析 nvidia-smi 输出"
+        }
+    }
+}
+
+public enum NvidiaSMIParser {
+    public static let queryCommand =
+        "nvidia-smi --query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,power.limit --format=csv,noheader,nounits"
+
+    public static func parse(_ output: String) throws -> [GPUInfo] {
+        let trimmed = output.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw NvidiaSMIParserError.emptyOutput
+        }
+
+        let lines = trimmed.components(separatedBy: .newlines)
+        var gpus: [GPUInfo] = []
+
+        for rawLine in lines {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.isEmpty { continue }
+
+            let columns = line.split(separator: ",", omittingEmptySubsequences: false)
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+            // Require at least the 5 core fields: index, name, util, memUsed, memTotal
+            guard columns.count >= 5,
+                  let index = Int(columns[0]),
+                  !columns[1].isEmpty,
+                  let utilization = parseOptionalInt(columns[2]),
+                  let memUsed = parseOptionalInt(columns[3]),
+                  let memTotal = parseOptionalInt(columns[4])
+            else {
+                continue
+            }
+
+            let temp = columns.count > 5 ? parseOptionalInt(columns[5]) : nil
+            let powerDraw = columns.count > 6 ? parseOptionalDouble(columns[6]) : nil
+            let powerLimit = columns.count > 7 ? parseOptionalDouble(columns[7]) : nil
+
+            gpus.append(
+                GPUInfo(
+                    index: index,
+                    name: columns[1],
+                    utilizationPercent: utilization,
+                    memoryUsedMiB: memUsed,
+                    memoryTotalMiB: memTotal,
+                    temperatureC: temp,
+                    powerDrawW: powerDraw,
+                    powerLimitW: powerLimit
+                )
+            )
+        }
+
+        guard !gpus.isEmpty else {
+            throw NvidiaSMIParserError.noValidGPULines
+        }
+
+        return gpus.sorted { $0.index < $1.index }
+    }
+
+    private static func parseOptionalInt(_ value: String) -> Int? {
+        if isNotAvailable(value) { return nil }
+        if let intVal = Int(value) { return intVal }
+        if let doubleVal = Double(value) { return Int(doubleVal.rounded()) }
+        return nil
+    }
+
+    private static func parseOptionalDouble(_ value: String) -> Double? {
+        if isNotAvailable(value) { return nil }
+        return Double(value)
+    }
+
+    private static func isNotAvailable(_ value: String) -> Bool {
+        let lower = value.lowercased()
+        return lower.isEmpty || lower.contains("n/a") || lower.contains("not supported")
+    }
+}
