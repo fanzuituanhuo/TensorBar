@@ -27,6 +27,7 @@ enum TBColors {
         case .available: return available
         case .light: return warning
         case .busy: return accent
+        case .unknown: return textTertiary
         }
     }
 

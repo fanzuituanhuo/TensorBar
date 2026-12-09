@@ -5,6 +5,7 @@ struct SettingsView: View {
     let store: GPUStore
     var compact: Bool = false
 
+    @Environment(\.openWindow) private var openWindow
     @State private var sshHostInput = ""
     @State private var nameInput = ""
     @State private var portInput = ""
@@ -75,7 +76,13 @@ struct SettingsView: View {
                                 addManualServer()
                             }
                             .buttonStyle(.borderedProminent)
-                            .disabled(sshHostInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            .disabled(draftDestination == nil)
+                        }
+
+                        if let draftValidationMessage {
+                            Text(draftValidationMessage)
+                                .font(TBTypography.caption)
+                                .foregroundStyle(TBColors.critical)
                         }
 
                         if !store.servers.isEmpty {
@@ -185,6 +192,40 @@ struct SettingsView: View {
                             .labelsHidden()
                             .frame(width: 240)
                         }
+
+                        Divider().overlay(TBColors.subtleBorder)
+
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Welcome Screen on Launch")
+                                    .font(TBTypography.cardTitle)
+                                    .foregroundStyle(TBColors.textPrimary)
+                                Text("Show the TensorBar welcome screen each time the app launches")
+                                    .font(TBTypography.caption)
+                                    .foregroundStyle(TBColors.textSecondary)
+                            }
+
+                            Spacer()
+
+                            Button("Preview") {
+                                NSApp.setActivationPolicy(.regular)
+                                openWindow(id: TensorBarApp.welcomeWindowID)
+                                NSApp.activate(ignoringOtherApps: true)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+
+                            Toggle(
+                                "",
+                                isOn: Binding(
+                                    get: { store.showWelcomeOnLaunch },
+                                    set: { store.setShowWelcomeOnLaunch($0) }
+                                )
+                            )
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+                        }
                     }
                 }
 
@@ -228,11 +269,35 @@ struct SettingsView: View {
         return store.availableSSHHosts.filter { !configured.contains($0) }
     }
 
+    private var draftDestination: SSHDestination? {
+        guard case .success(let port) = SSHDestination.parsePortText(portInput) else {
+            return nil
+        }
+        guard case .success(let destination) = SSHDestination.parse(host: sshHostInput, port: port) else {
+            return nil
+        }
+        return destination
+    }
+
+    private var draftValidationMessage: String? {
+        switch SSHDestination.parsePortText(portInput) {
+        case .failure:
+            return "Port must be an integer from 1 to 65535."
+        case .success(let port):
+            switch SSHDestination.parse(host: sshHostInput, port: port) {
+            case .success, .failure(.emptyHost):
+                return nil
+            case .failure(.invalidHost):
+                return "Enter a hostname, IPv4 address, user@host, or [IPv6]."
+            case .failure(.invalidPort):
+                return "Port must be an integer from 1 to 65535."
+            }
+        }
+    }
+
     private func addManualServer() {
-        let trimmedHost = sshHostInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedHost.isEmpty else { return }
-        let parsedPort = Int(portInput.trimmingCharacters(in: .whitespacesAndNewlines))
-        store.addServer(name: nameInput, sshHost: trimmedHost, port: parsedPort)
+        guard let destination = draftDestination else { return }
+        guard store.addServer(name: nameInput, sshHost: destination.host, port: destination.port) else { return }
         sshHostInput = ""
         nameInput = ""
         portInput = ""

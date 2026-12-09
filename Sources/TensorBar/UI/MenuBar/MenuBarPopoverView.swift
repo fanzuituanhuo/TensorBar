@@ -203,7 +203,8 @@ struct MenuBarPopoverView: View {
                 MenuBarActionRow(
                     title: "Connect via SSH",
                     icon: "terminal",
-                    shortcut: "⌘ ↵"
+                    shortcut: "⌘ ↵",
+                    isEnabled: QuickSSHLauncher.sshCommand(for: snapshot.config) != nil
                 ) {
                     QuickSSHLauncher.openTerminalSSH(for: snapshot.config)
                 }
@@ -313,9 +314,9 @@ private struct MenuBarGPURow: View {
 
                     Spacer()
 
-                    Text(isStale ? "Stale" : (gpu.isAvailable ? "Idle" : "\(gpu.utilizationPercent)%"))
+                    Text(statusText)
                         .font(TBTypography.metricSmall)
-                        .foregroundStyle(isStale ? TBColors.textTertiary : (gpu.isAvailable ? TBColors.available : TBColors.textPrimary))
+                        .foregroundStyle(statusColor)
                 }
 
                 HStack(spacing: TBSpacing.sm) {
@@ -323,17 +324,26 @@ private struct MenuBarGPURow: View {
                         ZStack(alignment: .leading) {
                             Capsule()
                                 .fill(TBColors.border.opacity(0.6))
-                            Capsule()
-                                .fill(gpu.isAvailable ? TBColors.available : TBColors.accent)
-                                .frame(width: max(2, geo.size.width * gpu.memoryRatio))
+                            if let ratio = gpu.memoryRatio {
+                                Capsule()
+                                    .fill(gpu.isAvailable ? TBColors.available : TBColors.accent)
+                                    .frame(width: max(2, geo.size.width * ratio))
+                            }
                         }
                     }
                     .frame(height: 4)
 
-                    Text(String(format: "%.1f / %.0f GB", gpu.memoryUsedGiB, gpu.memoryTotalGiB))
-                        .font(TBTypography.micro.monospacedDigit())
-                        .foregroundStyle(TBColors.textSecondary)
-                        .frame(width: 78, alignment: .trailing)
+                    if let used = gpu.memoryUsedGiB, let total = gpu.memoryTotalGiB {
+                        Text(String(format: "%.1f / %.0f GB", used, total))
+                            .font(TBTypography.micro.monospacedDigit())
+                            .foregroundStyle(TBColors.textSecondary)
+                            .frame(width: 78, alignment: .trailing)
+                    } else {
+                        Text("VRAM —")
+                            .font(TBTypography.micro.monospacedDigit())
+                            .foregroundStyle(TBColors.textTertiary)
+                            .frame(width: 78, alignment: .trailing)
+                    }
                 }
             }
             .padding(.horizontal, 10)
@@ -354,12 +364,27 @@ private struct MenuBarGPURow: View {
         .onHover { isHovering = !isStale && $0 }
         .help(isStale ? "Host offline — stale reading, copy disabled" : "Click to copy \(gpu.cudaVisibleDevicesCommand)")
     }
+
+    private var statusText: String {
+        if isStale { return "Stale" }
+        if gpu.isAvailable { return "Idle" }
+        if let utilization = gpu.utilizationPercent { return "\(utilization)%" }
+        return "Unknown"
+    }
+
+    private var statusColor: Color {
+        if isStale { return TBColors.textTertiary }
+        if gpu.isAvailable { return TBColors.available }
+        if gpu.utilizationPercent == nil { return TBColors.textTertiary }
+        return TBColors.textPrimary
+    }
 }
 
 private struct MenuBarActionRow: View {
     let title: String
     let icon: String
     let shortcut: String
+    var isEnabled: Bool = true
     let action: () -> Void
 
     @State private var isHovering = false
@@ -398,6 +423,7 @@ private struct MenuBarActionRow: View {
             .animation(TBSpacing.transition, value: isHovering)
         }
         .buttonStyle(.plain)
-        .onHover { isHovering = $0 }
+        .disabled(!isEnabled)
+        .onHover { isHovering = isEnabled && $0 }
     }
 }

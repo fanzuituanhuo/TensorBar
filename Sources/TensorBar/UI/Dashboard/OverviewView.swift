@@ -31,18 +31,22 @@ struct OverviewView: View {
                         MetricCard(
                             title: "GPU Available",
                             value: store.totalGPUCount > 0 ? "\(store.freeGPUCount) / \(store.totalGPUCount)" : "—",
-                            subtitle: store.totalGPUCount == 0
-                                ? "Status unknown"
-                                : (store.freeGPUCount > 0 ? "Ready for training" : "All devices busy"),
-                            accentColor: store.totalGPUCount == 0
-                                ? TBColors.textSecondary
-                                : (store.freeGPUCount > 0 ? TBColors.available : TBColors.warning)
+                            subtitle: OverviewSummary.availabilitySubtitle(
+                                freeCount: store.freeGPUCount,
+                                totalCount: store.totalGPUCount,
+                                unknownCount: store.unknownGPUCount
+                            ),
+                            accentColor: availabilityAccent
                         )
 
                         MetricCard(
                             title: "VRAM Free",
-                            value: String(format: "%.1f GB", totalFreeVRAM),
-                            subtitle: String(format: "of %.0f GB total", totalVRAM)
+                            value: String(format: "%.1f GB", store.measuredFreeMemoryGiB),
+                            subtitle: OverviewSummary.memorySubtitle(
+                                totalGiB: store.measuredTotalMemoryGiB,
+                                hasGPUs: store.totalGPUCount > 0,
+                                isComplete: store.isMemorySummaryComplete
+                            )
                         )
 
                         MetricCard(
@@ -111,9 +115,13 @@ struct OverviewView: View {
                                 .font(TBTypography.caption)
                                 .foregroundStyle(TBColors.critical)
                         } else {
-                            Text("· \(snapshot.freeCount)/\(snapshot.totalCount) available")
-                                .font(TBTypography.caption)
-                                .foregroundStyle(TBColors.textSecondary)
+                            Text(OverviewSummary.serverCaption(
+                                freeCount: snapshot.freeCount,
+                                totalCount: snapshot.totalCount,
+                                unknownCount: snapshot.unknownGPUCount
+                            ))
+                            .font(TBTypography.caption)
+                            .foregroundStyle(TBColors.textSecondary)
                         }
                     }
                 }
@@ -203,12 +211,11 @@ struct OverviewView: View {
         return "· status unknown"
     }
 
-    private var totalFreeVRAM: Double {
-        store.liveEnabledSnapshots.reduce(0) { $0 + $1.totalMemoryFreeGiB }
-    }
-
-    private var totalVRAM: Double {
-        store.liveEnabledSnapshots.reduce(0) { $0 + $1.totalMemoryGiB }
+    private var availabilityAccent: Color {
+        if store.totalGPUCount == 0 || (store.freeGPUCount == 0 && store.unknownGPUCount > 0) {
+            return TBColors.textSecondary
+        }
+        return store.freeGPUCount > 0 ? TBColors.available : TBColors.warning
     }
 
     private var onlineHostCount: Int {

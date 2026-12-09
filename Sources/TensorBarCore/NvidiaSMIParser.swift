@@ -37,18 +37,19 @@ public enum NvidiaSMIParser {
             let hasUUID = columns.count >= 6 && isGPUUUID(columns[1])
             let offset = hasUUID ? 1 : 0
 
-            // Require at least the 5 core fields: index, [uuid], name, util, memUsed, memTotal
-            guard columns.count >= 5 + offset,
+            // Device identity (index, optional UUID, name) is required so the card is never
+            // dropped; utilization/memory readings may legitimately be N/A on some GPUs.
+            guard columns.count >= 3 + offset,
                   let index = Int(columns[0]),
-                  !columns[1 + offset].isEmpty,
-                  let utilization = parseOptionalInt(columns[2 + offset]),
-                  let memUsed = parseOptionalInt(columns[3 + offset]),
-                  let memTotal = parseOptionalInt(columns[4 + offset])
+                  !columns[1 + offset].isEmpty
             else {
                 continue
             }
 
             let uuid = hasUUID ? columns[1] : nil
+            let utilization = parseOptionalInt(columns[2 + offset])
+            let memUsed = columns.count > 3 + offset ? parseOptionalInt(columns[3 + offset]) : nil
+            let memTotal = columns.count > 4 + offset ? parseOptionalInt(columns[4 + offset]) : nil
             let temp = columns.count > 5 + offset ? parseOptionalInt(columns[5 + offset]) : nil
             let powerDraw = columns.count > 6 + offset ? parseOptionalDouble(columns[6 + offset]) : nil
             let powerLimit = columns.count > 7 + offset ? parseOptionalDouble(columns[7 + offset]) : nil

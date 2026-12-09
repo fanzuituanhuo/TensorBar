@@ -4,9 +4,6 @@ import TensorBarCore
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
-        // Start unobtrusively in the menu bar; promote to regular activation policy when a window opens.
-        NSApp.setActivationPolicy(.accessory)
-
         NotificationCenter.default.addObserver(
             self,
             selector: #selector(handleWindowWillClose),
@@ -15,10 +12,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         )
     }
 
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        false
+    }
+
     @objc private func handleWindowWillClose(_ notification: Notification) {
         DispatchQueue.main.async {
             let hasVisibleMainWindow = NSApp.windows.contains { window in
-                window.isVisible && window.canBecomeMain && !(window is NSPanel)
+                (window.isVisible || window.styleMask.contains(.fullScreen))
+                    && window.canBecomeMain
+                    && !(window is NSPanel)
             }
             if !hasVisibleMainWindow {
                 NSApp.setActivationPolicy(.accessory)
@@ -30,10 +33,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 @main
 struct TensorBarApp: App {
     static let dashboardWindowID = "dashboard"
+    static let welcomeWindowID = "welcome"
 
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @Environment(\.openWindow) private var openWindow
+    @Environment(\.dismissWindow) private var dismissWindow
     @State private var store: GPUStore
+    @State private var didCheckStartupPresentation = false
 
     init() {
         let gpuStore = GPUStore()
@@ -42,19 +48,40 @@ struct TensorBarApp: App {
     }
 
     var body: some Scene {
+        // Launch Welcome Window (TensorBar Setup)
+        Window("TensorBar Setup", id: Self.welcomeWindowID) {
+            WelcomeView(store: store) {
+                dismissWindow(id: Self.welcomeWindowID)
+                openDashboardWindow()
+            }
+            .windowFullScreenBehavior(.disabled)
+        }
+        .windowStyle(.hiddenTitleBar)
+        .windowResizability(.contentSize)
+        .defaultPosition(.center)
+
         // Primary AI Computing Workspace Window
         Window("TensorBar", id: Self.dashboardWindowID) {
             WorkspaceView(store: store)
                 .frame(minWidth: 920, minHeight: 600)
+                .windowFullScreenBehavior(.enabled)
         }
         .defaultSize(width: 1120, height: 700)
         .windowToolbarStyle(.unified)
+        .windowResizability(.contentMinSize)
+        .windowManagerRole(.principal)
         .commands {
             CommandGroup(after: .newItem) {
                 Button("Refresh All GPUs") {
                     Task { await store.refreshAll() }
                 }
                 .keyboardShortcut("r", modifiers: .command)
+
+                Divider()
+
+                Button("Show Welcome Screen") {
+                    openCenteredWindow(id: Self.welcomeWindowID)
+                }
             }
         }
 
@@ -65,19 +92,34 @@ struct TensorBarApp: App {
             }
         } label: {
             MenuBarLabelView(store: store)
+                .onAppear {
+                    guard !didCheckStartupPresentation else { return }
+                    didCheckStartupPresentation = true
+                    if store.showWelcomeOnLaunch {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                            openCenteredWindow(id: Self.welcomeWindowID)
+                        }
+                    } else {
+                        NSApp.setActivationPolicy(.accessory)
+                    }
+                }
         }
         .menuBarExtraStyle(.window)
 
         // Native macOS Settings Scene (⌘,)
         Settings {
             SettingsView(store: store, compact: true)
-                .frame(width: 560, height: 480)
+                .frame(width: 560, height: 520)
         }
     }
 
     private func openDashboardWindow() {
+        openCenteredWindow(id: Self.dashboardWindowID)
+    }
+
+    private func openCenteredWindow(id: String) {
         NSApp.setActivationPolicy(.regular)
-        openWindow(id: Self.dashboardWindowID)
+        openWindow(id: id)
         NSApp.activate(ignoringOtherApps: true)
     }
 }

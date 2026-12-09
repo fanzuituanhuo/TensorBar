@@ -16,20 +16,32 @@ struct WorkspaceView: View {
     @State private var searchText: String = ""
     @State private var toastMessage: String?
     @State private var toastTask: Task<Void, Never>?
+    @State private var hostWindow: NSWindow?
+    @State private var isFullScreen: Bool = false
 
     var body: some View {
         NavigationSplitView {
             sidebarView
-                .navigationSplitViewColumnWidth(min: 190, ideal: 215, max: 250)
+                .navigationSplitViewColumnWidth(min: 190, ideal: 220, max: 280)
         } content: {
             centerContentView
-                .navigationSplitViewColumnWidth(min: 460, ideal: 580)
+                .navigationSplitViewColumnWidth(min: 460, ideal: 680)
         } detail: {
             inspectorColumnView
-                .navigationSplitViewColumnWidth(min: 240, ideal: 270, max: 320)
+                .navigationSplitViewColumnWidth(min: 250, ideal: 290, max: 360)
         }
         .navigationSplitViewStyle(.balanced)
         .background(TBColors.background)
+        .background(
+            WindowFullScreenConfigurator(
+                onWindowResolved: { window in
+                    hostWindow = window
+                },
+                onFullScreenChanged: { fullScreen in
+                    isFullScreen = fullScreen
+                }
+            )
+        )
         .searchable(text: $searchText, placement: .toolbar, prompt: "Filter hosts or GPUs")
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
@@ -54,7 +66,20 @@ struct WorkspaceView: View {
                     }
                     .help("Connect via SSH (⌘↵)")
                     .keyboardShortcut(.return, modifiers: .command)
+                    .disabled(QuickSSHLauncher.sshCommand(for: activeServer.config) == nil)
                 }
+
+                Button {
+                    FullScreenController.toggle(window: hostWindow)
+                } label: {
+                    Label(
+                        isFullScreen ? "Exit Full Screen" : "Enter Full Screen",
+                        systemImage: isFullScreen
+                            ? "arrow.down.right.and.arrow.up.left"
+                            : "arrow.up.left.and.arrow.down.right"
+                    )
+                }
+                .help(isFullScreen ? "Exit Full Screen (⌃⌘F)" : "Enter Full Screen (⌃⌘F)")
             }
         }
         .overlay(alignment: .bottom) {

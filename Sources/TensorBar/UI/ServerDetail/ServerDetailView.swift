@@ -42,8 +42,10 @@ struct ServerDetailView: View {
 
                     MetricCard(
                         title: "VRAM used",
-                        value: snapshot.gpus.isEmpty ? "—" : String(format: "%.1f GB", snapshot.totalMemoryUsedGiB),
-                        subtitle: snapshot.gpus.isEmpty ? nil : (snapshot.isStale ? "Cached reading" : String(format: "of %.0f GB", snapshot.totalMemoryGiB))
+                        value: snapshot.gpus.compactMap(\.memoryUsedMiB).isEmpty
+                            ? "—"
+                            : String(format: "%.1f GB", snapshot.totalMemoryUsedGiB),
+                        subtitle: vramSubtitle
                     )
 
                     MetricCard(
@@ -129,16 +131,20 @@ struct ServerDetailView: View {
 
                 // Live Utilization Chart for Selected GPU
                 if let gpu = activeGPU {
+                    // One reference time for both the sample window and the chart domain.
+                    let now = Date()
                     let samples = store.history(
                         for: snapshot.id,
-                        gpuIndex: gpu.index,
-                        range: selectedRange
+                        gpuID: gpu.historyKey,
+                        range: selectedRange,
+                        now: now
                     )
                     MetricChart(
                         title: "GPU \(gpu.index) utilization",
                         samples: samples,
                         selectedRange: $selectedRange,
-                        currentValue: gpu.utilizationPercent
+                        currentValue: gpu.utilizationPercent,
+                        now: now
                     )
                 }
             }
@@ -205,6 +211,15 @@ struct ServerDetailView: View {
             RoundedRectangle(cornerRadius: TBSpacing.controlRadius, style: .continuous)
                 .stroke(TBColors.critical.opacity(0.3), lineWidth: 1)
         )
+    }
+
+    private var vramSubtitle: String? {
+        guard !snapshot.gpus.isEmpty else { return nil }
+        if snapshot.isStale { return "Cached reading" }
+        guard snapshot.totalMemoryGiB > 0 else { return "VRAM unknown" }
+        return snapshot.hasUnknownMemoryMetrics
+            ? String(format: "of %.0f GB · partial", snapshot.totalMemoryGiB)
+            : String(format: "of %.0f GB", snapshot.totalMemoryGiB)
     }
 
     private var staleLastSyncLabel: String {

@@ -3,17 +3,16 @@ import Foundation
 import TensorBarCore
 
 enum QuickSSHLauncher {
-    static func sshCommand(for server: ServerConfig) -> String {
-        if let port = server.port, port > 0 {
-            return "ssh -p \(port) \(server.sshHost)"
+    static func sshCommand(for server: ServerConfig) -> String? {
+        guard case .success(let destination) = SSHDestination.parse(host: server.sshHost, port: server.port) else {
+            return nil
         }
-        return "ssh \(server.sshHost)"
+        return destination.shellCommand
     }
 
     static func openTerminalSSH(for server: ServerConfig) {
-        let cmd = sshCommand(for: server)
-        let escaped = cmd.replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "\"", with: "\\\"")
+        guard let cmd = sshCommand(for: server) else { return }
+        let escaped = appleScriptString(cmd)
         let script = """
         tell application "Terminal"
             activate
@@ -40,5 +39,25 @@ enum QuickSSHLauncher {
         if minutes < 60 { return "\(minutes)m ago" }
         let hours = minutes / 60
         return "\(hours)h ago"
+    }
+
+    /// AppleScript double-quoted string literal. Shell quoting is applied before this step.
+    private static func appleScriptString(_ value: String) -> String {
+        var encoded = ""
+        for character in value {
+            switch character {
+            case "\\":
+                encoded += "\\\\"
+            case "\"":
+                encoded += "\\\""
+            case "\n":
+                encoded += "\\n"
+            case "\r":
+                encoded += "\\r"
+            default:
+                encoded.append(character)
+            }
+        }
+        return encoded
     }
 }

@@ -7,6 +7,9 @@ struct MetricChart: View {
     let samples: [GPUMetricSample]
     @Binding var selectedRange: ChartTimeRange
     var currentValue: Int? = nil
+    /// Shared reference time used both for filtering `samples` and pinning the
+    /// x-axis domain, so the chart always spans "start … now".
+    var now: Date = Date()
 
     var body: some View {
         VStack(alignment: .leading, spacing: TBSpacing.md) {
@@ -80,6 +83,7 @@ struct MetricChart: View {
                     .foregroundStyle(TBColors.accent)
                 }
                 .chartYScale(domain: 0...100)
+                .chartXScale(domain: axisDomain)
                 .chartXAxis(.hidden)
                 .chartYAxis {
                     AxisMarks(position: .leading, values: [0, 50, 100]) { value in
@@ -122,5 +126,10 @@ struct MetricChart: View {
             RoundedRectangle(cornerRadius: TBSpacing.cardRadius, style: .continuous)
                 .stroke(TBColors.border, lineWidth: 1)
         )
+    }
+
+    private var axisDomain: ClosedRange<Date> {
+        let start = now.addingTimeInterval(-selectedRange.durationSeconds)
+        return start...now
     }
 }

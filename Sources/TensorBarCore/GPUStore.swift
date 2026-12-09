@@ -9,17 +9,21 @@ public final class GPUStore {
     private static let serversStorageKey = "tensorbar.servers.v1"
     private static let refreshIntervalStorageKey = "tensorbar.refreshIntervalSeconds.v1"
     private static let themeStorageKey = "tensorbar.theme.v1"
+    private static let showWelcomeOnLaunchStorageKey = "tensorbar.showWelcomeOnLaunch.v1"
     private static let maxHistoryRetentionSeconds: TimeInterval = 24 * 60 * 60
 
     public private(set) var servers: [ServerConfig] = []
     public private(set) var snapshots: [ServerSnapshot] = []
     public private(set) var refreshIntervalSeconds: Int = 15
     public private(set) var theme: AppTheme = .system
+    public private(set) var showWelcomeOnLaunch: Bool = true
     public private(set) var isRefreshing: Bool = false
     public private(set) var availableSSHHosts: [String] = []
 
-    /// In-memory time-series history keyed by server ID -> GPU index -> samples.
-    private var metricHistory: [UUID: [Int: [GPUMetricSample]]] = [:]
+    /// In-memory time-series history keyed by server ID -> GPU history key -> samples.
+    /// The history key is the GPU UUID (see `GPUInfo.historyKey`) so index reordering
+    /// never mixes two physical cards into one curve.
+    private var metricHistory: [UUID: [String: [GPUMetricSample]]] = [:]
 
     private let collector: any GPUCollector
     private let userDefaults: UserDefaults
@@ -58,6 +62,26 @@ public final class GPUStore {
         liveEnabledSnapshots.reduce(0) { $0 + $1.freeCount }
     }
 
+    public var unknownGPUCount: Int {
+        liveEnabledSnapshots.reduce(0) { $0 + $1.unknownGPUCount }
+    }
+
+    /// A complete summary requires every enabled host to be online with full VRAM
+    /// readings. Checking only hosts that happen to have readings would call the
+    /// missing VRAM of an offline peer "complete".
+    public var isMemorySummaryComplete: Bool {
+        guard !enabledSnapshots.isEmpty else { return false }
+        return enabledSnapshots.allSatisfy(\.isMemorySummaryComplete)
+    }
+
+    public var measuredFreeMemoryGiB: Double {
+        liveEnabledSnapshots.reduce(0) { $0 + $1.measuredMemoryFreeGiB }
+    }
+
+    public var measuredTotalMemoryGiB: Double {
+        liveEnabledSnapshots.reduce(0) { $0 + $1.measuredMemoryTotalGiB }
+    }
+
     public var hasAnyConnectedServer: Bool {
         enabledSnapshots.contains { $0.state.isConnected }
     }
@@ -84,21 +108,30 @@ public final class GPUStore {
         return "--"
     }
 
+    /// Returns samples for the selected range. Callers should pass the same `now`
+    /// they use for the chart's x-axis domain, otherwise the plotted window and
+    /// the "start … now" labels drift apart.
     public func history(
         for serverID: UUID,
-        gpuIndex: Int,
-        range: ChartTimeRange
+        gpuID: String,
+        range: ChartTimeRange,
+        now: Date = Date()
     ) -> [GPUMetricSample] {
-        guard let samples = metricHistory[serverID]?[gpuIndex], !samples.isEmpty else {
+        guard let samples = metricHistory[serverID]?[gpuID], !samples.isEmpty else {
             return []
         }
-        let cutoff = Date().addingTimeInterval(-range.durationSeconds)
-        return samples.filter { $0.timestamp >= cutoff }
+        let cutoff = now.addingTimeInterval(-range.durationSeconds)
+        return samples.filter { $0.timestamp >= cutoff && $0.timestamp <= now }
     }
 
     public func setTheme(_ newTheme: AppTheme) {
         theme = newTheme
         userDefaults.set(newTheme.rawValue, forKey: Self.themeStorageKey)
+    }
+
+    public func setShowWelcomeOnLaunch(_ enabled: Bool) {
+        showWelcomeOnLaunch = enabled
+        userDefaults.set(enabled, forKey: Self.showWelcomeOnLaunchStorageKey)
     }
 
     // MARK: - Polling Lifecycle
@@ -199,15 +232,17 @@ public final class GPUStore {
 
     // MARK: - Server Management
 
-    public func addServer(name: String, sshHost: String, port: Int? = nil) {
-        let trimmedHost = sshHost.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedHost.isEmpty else { return }
+    @discardableResult
+    public func addServer(name: String, sshHost: String, port: Int? = nil) -> Bool {
+        guard case .success(let destination) = SSHDestination.parse(host: sshHost, port: port) else {
+            return false
+        }
 
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let config = ServerConfig(
-            name: trimmedName.isEmpty ? trimmedHost : trimmedName,
-            sshHost: trimmedHost,
-            port: port,
+            name: trimmedName.isEmpty ? destination.host : trimmedName,
+            sshHost: destination.host,
+            port: destination.port,
             isEnabled: true
         )
 
@@ -218,6 +253,7 @@ public final class GPUStore {
         Task {
             await refresh(serverID: config.id)
         }
+        return true
     }
 
     public func removeServer(id: UUID) {
@@ -309,13 +345,20 @@ public final class GPUStore {
         var serverSeries = metricHistory[serverID] ?? [:]
 
         for gpu in collection.gpus {
-            var samples = serverSeries[gpu.index] ?? []
+            // Skip history points for GPUs that omit utilization/VRAM; charting a
+            // fabricated zero would misreport an unknown reading as idle.
+            guard let utilizationPercent = gpu.utilizationPercent,
+                  let memoryRatio = gpu.memoryRatio,
+                  let memoryUsedGiB = gpu.memoryUsedGiB
+            else { continue }
+
+            var samples = serverSeries[gpu.historyKey] ?? []
             samples.append(
                 GPUMetricSample(
                     timestamp: collection.collectedAt,
-                    utilizationPercent: gpu.utilizationPercent,
-                    memoryRatio: gpu.memoryRatio,
-                    memoryUsedGiB: gpu.memoryUsedGiB,
+                    utilizationPercent: utilizationPercent,
+                    memoryRatio: memoryRatio,
+                    memoryUsedGiB: memoryUsedGiB,
                     temperatureC: gpu.temperatureC,
                     powerDrawW: gpu.powerDrawW
                 )
@@ -323,7 +366,7 @@ public final class GPUStore {
             if samples.count > 120 {
                 samples.removeAll { $0.timestamp < cutoff }
             }
-            serverSeries[gpu.index] = samples
+            serverSeries[gpu.historyKey] = samples
         }
 
         metricHistory[serverID] = serverSeries
@@ -338,6 +381,10 @@ public final class GPUStore {
         if let rawTheme = userDefaults.string(forKey: Self.themeStorageKey),
            let decodedTheme = AppTheme(rawValue: rawTheme) {
             theme = decodedTheme
+        }
+
+        if userDefaults.object(forKey: Self.showWelcomeOnLaunchStorageKey) != nil {
+            showWelcomeOnLaunch = userDefaults.bool(forKey: Self.showWelcomeOnLaunchStorageKey)
         }
 
         if let data = userDefaults.data(forKey: Self.serversStorageKey),

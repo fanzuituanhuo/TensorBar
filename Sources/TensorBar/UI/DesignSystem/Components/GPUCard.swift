@@ -31,10 +31,14 @@ struct GPUCard: View {
                         Text("Available")
                             .font(TBTypography.label)
                             .foregroundStyle(TBColors.available)
-                    } else {
-                        Text("\(gpu.utilizationPercent)%")
+                    } else if let utilization = gpu.utilizationPercent {
+                        Text("\(utilization)%")
                             .font(TBTypography.metricMedium)
                             .foregroundStyle(TBColors.textPrimary)
+                    } else {
+                        Text("Unknown")
+                            .font(TBTypography.label)
+                            .foregroundStyle(TBColors.textTertiary)
                     }
                 }
 
@@ -43,18 +47,26 @@ struct GPUCard: View {
                     ZStack(alignment: .leading) {
                         Capsule()
                             .fill(TBColors.border.opacity(0.65))
-                        Capsule()
-                            .fill(barColor)
-                            .frame(width: max(3, geo.size.width * gpu.memoryRatio))
+                        if let ratio = gpu.memoryRatio {
+                            Capsule()
+                                .fill(barColor)
+                                .frame(width: max(3, geo.size.width * ratio))
+                        }
                     }
                 }
                 .frame(height: 5)
 
                 // Footer metrics: VRAM, Temp, Power
                 HStack(spacing: TBSpacing.sm) {
-                    Text(String(format: "%.1f / %.0f GB", gpu.memoryUsedGiB, gpu.memoryTotalGiB))
-                        .font(TBTypography.metricSmall)
-                        .foregroundStyle(TBColors.textSecondary)
+                    if let used = gpu.memoryUsedGiB, let total = gpu.memoryTotalGiB {
+                        Text(String(format: "%.1f / %.0f GB", used, total))
+                            .font(TBTypography.metricSmall)
+                            .foregroundStyle(TBColors.textSecondary)
+                    } else {
+                        Text("VRAM unknown")
+                            .font(TBTypography.metricSmall)
+                            .foregroundStyle(TBColors.textTertiary)
+                    }
 
                     Spacer()
 
@@ -103,6 +115,7 @@ struct GPUCard: View {
         case .available: return TBColors.available
         case .light: return TBColors.warning
         case .busy: return TBColors.accent
+        case .unknown: return TBColors.textTertiary
         }
     }
 }

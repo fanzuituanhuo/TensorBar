@@ -53,6 +53,76 @@ struct NvidiaSMIParserTests {
         #expect(gpus[0].isAvailable == true)
     }
 
+    @Test("Keeps devices with N/A core metrics as unknown instead of dropping them")
+    func keepsDevicesWithMissingCoreMetrics() throws {
+        let sample = """
+        0, GPU-11111111-2222-3333-4444-555555555550, NVIDIA A100-SXM4-80GB, [N/A], 1024, 81920, 40, 80.0, 300.0
+        1, GPU-11111111-2222-3333-4444-555555555551, NVIDIA A100-SXM4-80GB, 2, 100, 81920, 35, 20.0, 300.0
+        2, GPU-11111111-2222-3333-4444-555555555552, NVIDIA A100-SXM4-80GB, 40, [N/A], [N/A], 55, [N/A], 300.0
+        """
+
+        let gpus = try NvidiaSMIParser.parse(sample)
+        #expect(gpus.count == 3)
+
+        // Device identity is preserved even without a utilization reading.
+        #expect(gpus[0].uuid == "GPU-11111111-2222-3333-4444-555555555550")
+        #expect(gpus[0].utilizationPercent == nil)
+        #expect(gpus[0].availability == .unknown)
+        #expect(gpus[0].isAvailable == false)
+        #expect(gpus[0].cudaVisibleDevicesCommand == "CUDA_VISIBLE_DEVICES=GPU-11111111-2222-3333-4444-555555555550")
+
+        #expect(gpus[1].availability == .available)
+
+        // Missing VRAM readings also classify as unknown.
+        #expect(gpus[2].utilizationPercent == 40)
+        #expect(gpus[2].memoryUsedMiB == nil)
+        #expect(gpus[2].memoryTotalMiB == nil)
+        #expect(gpus[2].memoryRatio == nil)
+        #expect(gpus[2].availability == .unknown)
+
+        // The whole batch still succeeds: all three cards count toward the total,
+        // while only the verifiably idle card counts as free.
+        let snapshot = ServerSnapshot(
+            config: ServerConfig(name: "lab", sshHost: "lab"),
+            state: .connected(gpus: gpus, updatedAt: Date(), latencyMs: 12)
+        )
+        #expect(snapshot.totalCount == 3)
+        #expect(snapshot.freeCount == 1)
+        #expect(snapshot.unknownGPUCount == 2)
+        #expect(snapshot.isMemorySummaryComplete == false)
+        #expect(snapshot.cudaVisibleDevicesCommand == "CUDA_VISIBLE_DEVICES=GPU-11111111-2222-3333-4444-555555555551")
+    }
+
+    @Test("Does not treat missing used VRAM as a free card")
+    func missingUsedMemoryIsNotFreeCapacity() {
+        let gpus = [
+            GPUInfo(index: 0, uuid: "GPU-unknown", name: "A100", utilizationPercent: 0, memoryUsedMiB: nil, memoryTotalMiB: 81920),
+            GPUInfo(index: 1, uuid: "GPU-busy", name: "A100", utilizationPercent: 90, memoryUsedMiB: 80000, memoryTotalMiB: 81920)
+        ]
+        let snapshot = ServerSnapshot(
+            config: ServerConfig(name: "lab", sshHost: "lab"),
+            state: .connected(gpus: gpus, updatedAt: Date(), latencyMs: 8)
+        )
+
+        #expect(snapshot.freeCount == 0)
+        #expect(snapshot.unknownGPUCount == 1)
+        #expect(snapshot.totalCount == 2)
+        #expect(snapshot.isMemorySummaryComplete == false)
+        #expect(snapshot.measuredMemoryTotalGiB == 80)
+        #expect(snapshot.measuredMemoryFreeGiB == 1920.0 / 1024.0)
+        #expect(OverviewSummary.availabilitySubtitle(freeCount: 0, totalCount: 2, unknownCount: 1) == "1 unknown")
+        #expect(OverviewSummary.serverCaption(freeCount: 0, totalCount: 2, unknownCount: 1) == "· 0/2 available · 1 unknown")
+        #expect(OverviewSummary.memorySubtitle(totalGiB: 80, hasGPUs: true, isComplete: false) == "of 80 GB total · incomplete")
+    }
+
+    @Test("Overview calls a fully known busy fleet busy, and a complete memory total complete")
+    func completeFleetCopy() {
+        #expect(OverviewSummary.availabilitySubtitle(freeCount: 0, totalCount: 2, unknownCount: 0) == "All devices busy")
+        #expect(OverviewSummary.availabilitySubtitle(freeCount: 1, totalCount: 3, unknownCount: 2) == "Ready for training · 2 unknown")
+        #expect(OverviewSummary.memorySubtitle(totalGiB: 160, hasGPUs: true, isComplete: true) == "of 160 GB total · complete")
+        #expect(OverviewSummary.memorySubtitle(totalGiB: 0, hasGPUs: false, isComplete: false) == "No live readings")
+    }
+
     @Test("Throws on empty or unparseable output")
     func throwsOnInvalidOutput() {
         #expect(throws: NvidiaSMIParserError.emptyOutput) {
@@ -86,6 +156,395 @@ struct SSHConfigParserTests {
 
         let hosts = SSHConfigParser.parseHosts(from: config)
         #expect(hosts == ["nct4090", "lab-a100", "lab-h100"])
+    }
+}
+
+@Suite("SSH destination")
+struct SSHDestinationTests {
+    @Test("Accepts hostnames, user@host, and bracketed IPv6")
+    func acceptsSafeDestinations() {
+        let hosts = [
+            "nct4090",
+            "lab-a100",
+            "lab_h100",
+            "gpu.example.com",
+            "10.10.1.5",
+            "alice@nct4090",
+            "alice@10.10.1.5",
+            "[::1]",
+            "alice@[2001:db8::1]",
+            "alice@[fe80::1%en0]"
+        ]
+        for host in hosts {
+            guard case .success(let destination) = SSHDestination.parse(host: " \(host) ", port: nil) else {
+                Issue.record("expected \(host) to be valid")
+                continue
+            }
+            #expect(destination.host == host)
+            #expect(destination.port == nil)
+        }
+
+        guard case .success(let withPort) = SSHDestination.parse(host: "nct4090", port: 2222) else {
+            Issue.record("expected port 2222 to be valid")
+            return
+        }
+        #expect(withPort.port == 2222)
+        #expect(SSHDestination.parsePortText("022") == .success(22))
+        #expect(SSHDestination.parsePortText("") == .success(nil))
+    }
+
+    @Test("Rejects shell metacharacters and out-of-range ports")
+    func rejectsUnsafeDestinations() {
+        let hosts = [
+            "",
+            "   ",
+            "host; id",
+            "host && id",
+            "host | id",
+            "$(whoami)",
+            "`whoami`",
+            "host\nid",
+            "-oProxyCommand=calc",
+            "alice@-evil",
+            "alice@",
+            "@nct4090",
+            "alice@@nct4090",
+            "host name",
+            "host'name",
+            "host\"name",
+            "host\\name",
+            "host>out",
+            "nct4090:22",
+            "[::1",
+            "::1"
+        ]
+        for host in hosts {
+            guard case .failure(let error) = SSHDestination.parse(host: host, port: nil) else {
+                Issue.record("expected \(host) to be rejected")
+                continue
+            }
+            #expect(error == .emptyHost || error == .invalidHost)
+        }
+
+        #expect(SSHDestination.parse(host: "nct4090", port: 0) == .failure(.invalidPort))
+        #expect(SSHDestination.parse(host: "nct4090", port: -1) == .failure(.invalidPort))
+        #expect(SSHDestination.parse(host: "nct4090", port: 65_536) == .failure(.invalidPort))
+        #expect(SSHDestination.parsePortText("22;id") == .failure(.invalidPort))
+        #expect(SSHDestination.parsePortText("0") == .failure(.invalidPort))
+    }
+
+    @Test("Quotes the destination as one shell word and ends options with --")
+    func encodesShellArgumentBoundary() throws {
+        guard case .success(let destination) = SSHDestination.parse(host: "alice@nct4090", port: 2222) else {
+            Issue.record("expected a valid destination")
+            return
+        }
+
+        #expect(destination.shellCommand == "ssh -p 2222 -- 'alice@nct4090'")
+        #expect(try shellWords(destination.shellCommand) == ["ssh", "-p", "2222", "--", "alice@nct4090"])
+
+        let payload = "a'; echo injected; '\nb"
+        #expect(try shellWords(SSHDestination.posixSingleQuoted(payload)) == [payload])
+    }
+
+    @Test("Strips IPv6 brackets only from the OpenSSH target")
+    func stripsIPv6BracketsForOpenSSH() throws {
+        guard case .success(let literal) = SSHDestination.parse(host: "[2001:db8::1]", port: nil),
+              case .success(let scoped) = SSHDestination.parse(host: "alice@[fe80::1%en0]", port: 2222) else {
+            Issue.record("expected bracketed IPv6 destinations to be saved")
+            return
+        }
+
+        #expect(literal.host == "[2001:db8::1]")
+        #expect(literal.optionTerminatedArguments == ["--", "2001:db8::1"])
+        #expect(literal.shellCommand == "ssh -- '2001:db8::1'")
+        #expect(try shellWords(literal.shellCommand) == ["ssh", "--", "2001:db8::1"])
+
+        #expect(scoped.host == "alice@[fe80::1%en0]")
+        #expect(scoped.optionTerminatedArguments == ["-p", "2222", "--", "alice@fe80::1%en0"])
+        #expect(try shellWords(scoped.shellCommand) == ["ssh", "-p", "2222", "--", "alice@fe80::1%en0"])
+    }
+}
+
+@Suite("SSH collector arguments")
+struct SSHCollectorArgumentTests {
+    @Test("Places -- immediately before the host")
+    func separatesOptionsFromHost() throws {
+        let collector = SSHGPUCollector(connectTimeoutSeconds: 5)
+        let args = try collector.sshArguments(for: ServerConfig(name: "lab", sshHost: "nct4090", port: 2222))
+        let separator = args.firstIndex(of: "--")
+        #expect(separator != nil)
+        guard let separator else { return }
+        #expect(args[args.index(after: separator)] == "nct4090")
+        #expect(args[args.index(before: separator)] == "2222")
+        #expect(args.last == NvidiaSMIParser.queryCommand)
+        #expect(args.firstIndex(of: "-o")! < separator)
+        #expect(!args[..<separator].contains("nct4090"))
+    }
+
+    @Test("Passes a bracketed IPv6 literal without its brackets")
+    func stripsIPv6BracketsBeforeHost() throws {
+        let collector = SSHGPUCollector()
+        let args = try collector.sshArguments(for: ServerConfig(name: "lab", sshHost: "alice@[2001:db8::1]", port: 22))
+        let separator = try #require(args.firstIndex(of: "--"))
+        #expect(args[args.index(after: separator)] == "alice@2001:db8::1")
+        #expect(!args.contains("alice@[2001:db8::1]"))
+    }
+
+    @Test("Refuses to build argv for an unsafe host or port")
+    func refusesUnsafeTarget() {
+        let collector = SSHGPUCollector()
+        expectCollectorError(.invalidHost) {
+            _ = try collector.sshArguments(for: ServerConfig(name: "bad", sshHost: "nct4090; id"))
+        }
+        expectCollectorError(.invalidPort) {
+            _ = try collector.sshArguments(for: ServerConfig(name: "bad", sshHost: "nct4090", port: 0))
+        }
+    }
+}
+
+@Suite("SSH collector output")
+struct SSHCollectorOutputTests {
+    @Test("Keeps only the leading bytes of a captured stream")
+    func limitsCapturedBytes() {
+        var buffer = Data()
+        CollectedOutputBuffer.append(Data("hello".utf8), to: &buffer, maxBytes: 8)
+        CollectedOutputBuffer.append(Data(" world!!".utf8), to: &buffer, maxBytes: 8)
+        CollectedOutputBuffer.append(Data("more".utf8), to: &buffer, maxBytes: 8)
+        #expect(buffer.count == 8)
+        #expect(String(decoding: buffer, as: UTF8.self) == "hello wo")
+    }
+
+    @Test("Drains stdout and stderr while the child is still writing")
+    func drainsPipesBeforeExit() async throws {
+        let line = "0, GPU-11111111-2222-3333-4444-555555555550, NVIDIA GeForce RTX 4090, 0, 20, 24564, 33, 19.42, 450.00"
+        let script = """
+        #!/bin/sh
+        printf '%s\\n' '\(line)'
+        # Each write is larger than a pipe buffer. Both streams run together, so a reader
+        # that waits for exit deadlocks before wait returns.
+        head -c 2097152 /dev/zero | tr '\\0' 'x' &
+        head -c 2097152 /dev/zero | tr '\\0' 'y' >&2 &
+        wait
+        """
+        let executable = try makeExecutableScript(script)
+        defer { try? FileManager.default.removeItem(at: executable.deletingLastPathComponent()) }
+
+        let collector = SSHGPUCollector(
+            sshExecutablePath: executable.path,
+            connectTimeoutSeconds: 1,
+            commandTimeoutSeconds: 5
+        )
+        let result = try await collector.collect(from: ServerConfig(name: "lab", sshHost: "nct4090"))
+        #expect(result.gpus.count == 1)
+        #expect(result.gpus[0].uuid == "GPU-11111111-2222-3333-4444-555555555550")
+    }
+
+    @Test("Times out when a grandchild keeps the pipes open after the child exits")
+    func timesOutWhenGrandchildHoldsPipes() async throws {
+        let holder = try makeGrandchildPipeHolder()
+        defer {
+            holder.killGrandchild()
+            try? FileManager.default.removeItem(at: holder.directory)
+        }
+
+        let collector = SSHGPUCollector(
+            sshExecutablePath: holder.executable.path,
+            connectTimeoutSeconds: 1,
+            commandTimeoutSeconds: 1
+        )
+        let readers = SSHReaderLease()
+
+        let started = ContinuousClock.now
+        do {
+            _ = try await collector.collect(from: ServerConfig(name: "lab", sshHost: "nct4090"), readerLease: readers)
+            Issue.record("expected the collection to time out")
+        } catch let error as SSHCollectorError {
+            guard case .timedOut(let seconds) = error else {
+                Issue.record("expected timeout, got \(error)")
+                return
+            }
+            #expect(seconds == 1)
+        }
+
+        let elapsed = started.duration(to: ContinuousClock.now)
+        #expect(elapsed < .seconds(5))
+        // The grandchild is still alive and still holds both pipes. Readers must exit anyway.
+        #expect(await readersBecameIdle(readers))
+        #expect(readers.isIdle)
+    }
+
+    @Test("Cancellation stops pipe readers without waiting for EOF")
+    func cancellationStopsPipeReaders() async throws {
+        let holder = try makeGrandchildPipeHolder()
+        defer {
+            holder.killGrandchild()
+            try? FileManager.default.removeItem(at: holder.directory)
+        }
+
+        let collector = SSHGPUCollector(
+            sshExecutablePath: holder.executable.path,
+            connectTimeoutSeconds: 1,
+            commandTimeoutSeconds: 30
+        )
+        let readers = SSHReaderLease()
+        let server = ServerConfig(name: "lab", sshHost: "nct4090")
+
+        let task = Task {
+            try await collector.collect(from: server, readerLease: readers)
+        }
+        try await Task.sleep(for: .milliseconds(200))
+        task.cancel()
+
+        do {
+            _ = try await task.value
+            Issue.record("expected cancellation")
+        } catch is CancellationError {
+        } catch {
+            Issue.record("expected cancellation, got \(error)")
+        }
+
+        #expect(await readersBecameIdle(readers))
+        #expect(readers.isIdle)
+    }
+
+    @Test("Cancellation before startup never launches the process")
+    func cancellationBeforeStartupDoesNotLaunch() async throws {
+        let marker = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tensorbar-spawned-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: marker) }
+
+        let script = """
+        #!/bin/sh
+        /usr/bin/touch '\(marker.path)'
+        exit 0
+        """
+        let executable = try makeExecutableScript(script)
+        defer { try? FileManager.default.removeItem(at: executable.deletingLastPathComponent()) }
+
+        let collector = SSHGPUCollector(
+            sshExecutablePath: executable.path,
+            connectTimeoutSeconds: 1,
+            commandTimeoutSeconds: 5
+        )
+        let readers = SSHReaderLease()
+        let server = ServerConfig(name: "lab", sshHost: "nct4090")
+
+        let task = Task {
+            // Park until cancelled so collect starts with the task already cancelled,
+            // covering both pre-registration and pre-launch cancellation.
+            while !Task.isCancelled {
+                await Task.yield()
+            }
+            return try await collector.collect(from: server, readerLease: readers)
+        }
+        task.cancel()
+
+        do {
+            _ = try await task.value
+            Issue.record("expected cancellation")
+        } catch is CancellationError {
+        } catch {
+            Issue.record("expected cancellation, got \(error)")
+        }
+
+        // Give a wrongly launched child time to create its marker.
+        try? await Task.sleep(for: .milliseconds(300))
+        #expect(!FileManager.default.fileExists(atPath: marker.path))
+        #expect(await readersBecameIdle(readers))
+        #expect(readers.isIdle)
+    }
+}
+
+private struct GrandchildPipeHolder {
+    let executable: URL
+    let directory: URL
+    let pidURL: URL
+
+    func killGrandchild() {
+        guard let text = try? String(contentsOf: pidURL, encoding: .utf8),
+              let pid = Int32(text.trimmingCharacters(in: .whitespacesAndNewlines)),
+              pid > 0 else { return }
+        kill(pid, SIGKILL)
+    }
+}
+
+private func makeGrandchildPipeHolder() throws -> GrandchildPipeHolder {
+    let directory = FileManager.default.temporaryDirectory
+        .appendingPathComponent("tensorbar-ssh-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    let pidURL = directory.appendingPathComponent("grandchild.pid")
+    let script = """
+    #!/bin/sh
+    # Inherit stdout and stderr, then outlive this shell so both pipes stay open.
+    sleep 30 &
+    echo $! > '\(pidURL.path)'
+    exit 0
+    """
+    let executable = directory.appendingPathComponent("fake-ssh")
+    try script.write(to: executable, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
+    return GrandchildPipeHolder(executable: executable, directory: directory, pidURL: pidURL)
+}
+
+private func readersBecameIdle(_ readers: SSHReaderLease) async -> Bool {
+    let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+    while !readers.isIdle && ContinuousClock.now < deadline {
+        try? await Task.sleep(for: .milliseconds(20))
+    }
+    return readers.isIdle
+}
+
+private func makeExecutableScript(_ source: String) throws -> URL {
+    let directory = FileManager.default.temporaryDirectory
+        .appendingPathComponent("tensorbar-ssh-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    let url = directory.appendingPathComponent("fake-ssh")
+    try source.write(to: url, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+    return url
+}
+
+private enum ShellWordError: Error {
+    case failed(Int32)
+}
+
+private func shellWords(_ command: String) throws -> [String] {
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: "/bin/sh")
+    process.arguments = ["-c", "set -- \(command); for arg in \"$@\"; do printf '%s\\0' \"$arg\"; done"]
+    let stdout = Pipe()
+    let stderr = Pipe()
+    process.standardOutput = stdout
+    process.standardError = stderr
+    try process.run()
+    process.waitUntilExit()
+    guard process.terminationStatus == 0 else {
+        throw ShellWordError.failed(process.terminationStatus)
+    }
+    let data = stdout.fileHandleForReading.readDataToEndOfFile()
+    var words = String(decoding: data, as: UTF8.self)
+        .split(separator: "\0", omittingEmptySubsequences: false)
+        .map(String.init)
+    if words.last?.isEmpty == true {
+        words.removeLast()
+    }
+    return words
+}
+
+private func expectCollectorError(_ expected: SSHCollectorError, _ body: () throws -> Void) {
+    do {
+        try body()
+        Issue.record("expected \(expected)")
+    } catch let error as SSHCollectorError {
+        switch (expected, error) {
+        case (.invalidHost, .invalidHost), (.invalidPort, .invalidPort):
+            break
+        default:
+            Issue.record("expected \(expected), got \(error)")
+        }
+    } catch {
+        Issue.record("unexpected error \(error)")
     }
 }
 
@@ -143,7 +602,11 @@ struct GPUStoreTests {
         #expect(store.menuBarText == "2/3 GPU")
         #expect(store.snapshots[0].cudaVisibleDevicesCommand == "CUDA_VISIBLE_DEVICES=GPU-aaaa-0000,GPU-cccc-2222")
 
-        let history = store.history(for: store.servers[0].id, gpuIndex: 1, range: .fiveMinutes)
+        let history = store.history(
+            for: store.servers[0].id,
+            gpuID: store.snapshots[0].gpus[1].historyKey,
+            range: .fiveMinutes
+        )
         #expect(history.count == 1)
         #expect(history[0].utilizationPercent == 95)
 
@@ -171,6 +634,117 @@ struct GPUStoreTests {
         #expect(store.freeGPUCount == 0)
         #expect(store.totalGPUCount == 0)
         #expect(store.menuBarText == "--")
+    }
+
+    @Test("VRAM summary is incomplete when an enabled host is offline")
+    func memorySummaryIncompleteWhenAnyEnabledHostOffline() async throws {
+        let suiteName = "tensorbar.tests.coverage.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        // Seed both hosts up front instead of using addServer, whose fire-and-forget
+        // refresh tasks would race the assertions below.
+        let configs = [
+            ServerConfig(name: "online-host", sshHost: "online-host"),
+            ServerConfig(name: "offline-host", sshHost: "offline-host")
+        ]
+        defaults.set(try JSONEncoder().encode(configs), forKey: "tensorbar.servers.v1")
+
+        let collector = MockCollector { server in
+            if server.sshHost == "offline-host" {
+                throw MockError.unreachable
+            }
+            return GPUCollectionResult(
+                gpus: [
+                    GPUInfo(index: 0, uuid: "GPU-online", name: "A100", utilizationPercent: 10, memoryUsedMiB: 1024, memoryTotalMiB: 81920)
+                ],
+                latencyMs: 40
+            )
+        }
+
+        let store = GPUStore(
+            collector: collector,
+            userDefaults: defaults,
+            sshHostsProvider: { [] }
+        )
+        #expect(store.servers.count == 2)
+
+        await store.refreshAll()
+
+        let online = store.snapshots.first { $0.config.sshHost == "online-host" }
+        let offline = store.snapshots.first { $0.config.sshHost == "offline-host" }
+
+        // The online host alone has full readings…
+        #expect(online?.isMemorySummaryComplete == true)
+        // …but the fleet total must not claim to be complete while a peer is offline.
+        #expect(offline?.state.errorMessage != nil)
+        #expect(store.enabledSnapshots.count == 2)
+        #expect(store.isMemorySummaryComplete == false)
+        #expect(store.measuredTotalMemoryGiB == 80)
+        #expect(OverviewSummary.memorySubtitle(
+            totalGiB: store.measuredTotalMemoryGiB,
+            hasGPUs: store.totalGPUCount > 0,
+            isComplete: store.isMemorySummaryComplete
+        ) == "of 80 GB total · incomplete")
+    }
+
+    @Test("Keys history by GPU UUID so a reordered index never mixes two cards")
+    func historyFollowsUUIDAcrossIndexChanges() async {
+        let suiteName = "tensorbar.tests.history.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let callCounter = LockedCounter()
+        let collector = MockCollector { _ in
+            if callCounter.next() == 1 {
+                return GPUCollectionResult(
+                    gpus: [
+                        GPUInfo(index: 0, uuid: "GPU-alpha", name: "A100", utilizationPercent: 90, memoryUsedMiB: 70000, memoryTotalMiB: 81920),
+                        GPUInfo(index: 1, uuid: "GPU-beta", name: "A100", utilizationPercent: 10, memoryUsedMiB: 1000, memoryTotalMiB: 81920)
+                    ],
+                    latencyMs: 50
+                )
+            }
+            // Driver restart reorders the same two physical cards.
+            return GPUCollectionResult(
+                gpus: [
+                    GPUInfo(index: 0, uuid: "GPU-beta", name: "A100", utilizationPercent: 20, memoryUsedMiB: 2000, memoryTotalMiB: 81920),
+                    GPUInfo(index: 1, uuid: "GPU-alpha", name: "A100", utilizationPercent: 80, memoryUsedMiB: 60000, memoryTotalMiB: 81920)
+                ],
+                latencyMs: 50
+            )
+        }
+
+        let store = GPUStore(
+            collector: collector,
+            userDefaults: defaults,
+            sshHostsProvider: { ["nct4090"] }
+        )
+        let serverID = store.servers[0].id
+
+        await store.refresh(serverID: serverID)
+        await store.refresh(serverID: serverID)
+
+        let alpha = store.history(for: serverID, gpuID: "GPU-alpha", range: .fiveMinutes)
+        #expect(alpha.map(\.utilizationPercent) == [90, 80])
+
+        let beta = store.history(for: serverID, gpuID: "GPU-beta", range: .fiveMinutes)
+        #expect(beta.map(\.utilizationPercent) == [10, 20])
+
+        // Index is still reported for display, independent of the history key.
+        #expect(store.snapshots[0].gpus.map(\.index) == [0, 1])
+        #expect(store.snapshots[0].gpus.map(\.historyKey) == ["GPU-beta", "GPU-alpha"])
+
+        // The caller-supplied "now" bounds the window on both ends, matching the
+        // chart's fixed x-axis domain.
+        let asOf = Date()
+        #expect(store.history(for: serverID, gpuID: "GPU-alpha", range: .fiveMinutes, now: asOf).count == 2)
+        #expect(store.history(
+            for: serverID,
+            gpuID: "GPU-alpha",
+            range: .fiveMinutes,
+            now: asOf.addingTimeInterval(-10 * 60)
+        ).isEmpty)
     }
 
     @Test("Drops older overlapping refresh result even if it finishes after a newer request")
@@ -285,6 +859,57 @@ struct GPUStoreTests {
 
         let slowAfter = store.snapshots.first { $0.config.sshHost == "slow-host" }
         #expect(slowAfter?.state.isConnected == true)
+    }
+
+    @Test("Does not save a host or port that cannot be executed safely")
+    func rejectsUnsafeServerOnSave() async {
+        let suiteName = "tensorbar.tests.destination.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let collector = MockCollector { _ in
+            GPUCollectionResult(gpus: [], latencyMs: 1)
+        }
+        let store = GPUStore(
+            collector: collector,
+            userDefaults: defaults,
+            sshHostsProvider: { [] }
+        )
+
+        #expect(store.addServer(name: "bad", sshHost: "nct4090; id") == false)
+        #expect(store.addServer(name: "bad", sshHost: "ok-host", port: 70_000) == false)
+        #expect(store.servers.isEmpty)
+
+        #expect(store.addServer(name: " ", sshHost: " lab-01 ", port: 22))
+        #expect(store.servers.count == 1)
+        #expect(store.servers[0].name == "lab-01")
+        #expect(store.servers[0].sshHost == "lab-01")
+        #expect(store.servers[0].port == 22)
+        await store.refreshAll()
+    }
+
+    @Test("Persists welcome screen on launch preference")
+    func welcomeOnLaunchPreference() {
+        let suiteName = "tensorbar.tests.welcome.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let store = GPUStore(
+            collector: MockCollector { _ in GPUCollectionResult(gpus: [], latencyMs: 10) },
+            userDefaults: defaults,
+            sshHostsProvider: { [] }
+        )
+        #expect(store.showWelcomeOnLaunch == true)
+
+        store.setShowWelcomeOnLaunch(false)
+        #expect(store.showWelcomeOnLaunch == false)
+
+        let reloaded = GPUStore(
+            collector: MockCollector { _ in GPUCollectionResult(gpus: [], latencyMs: 10) },
+            userDefaults: defaults,
+            sshHostsProvider: { [] }
+        )
+        #expect(reloaded.showWelcomeOnLaunch == false)
     }
 }
 

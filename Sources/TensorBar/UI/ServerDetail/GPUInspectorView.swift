@@ -71,16 +71,20 @@ struct GPUInspectorView: View {
                 .foregroundStyle(TBColors.textTertiary)
 
             VStack(spacing: 0) {
-                inspectorRow("Utilization", value: "\(gpu.utilizationPercent)%")
+                inspectorRow("Utilization", value: gpu.utilizationPercent.map { "\($0)%" } ?? "Unknown")
                 Divider().overlay(TBColors.subtleBorder)
                 inspectorRow(
                     "VRAM Used",
-                    value: String(format: "%.2f / %.2f GB", gpu.memoryUsedGiB, gpu.memoryTotalGiB)
+                    value: gpu.memoryUsedGiB.flatMap { used in
+                        gpu.memoryTotalGiB.map { String(format: "%.2f / %.2f GB", used, $0) }
+                    } ?? "Unknown"
                 )
                 Divider().overlay(TBColors.subtleBorder)
                 inspectorRow(
                     "VRAM Free",
-                    value: String(format: "%.2f GB", max(0, gpu.memoryTotalGiB - gpu.memoryUsedGiB)),
+                    value: gpu.memoryUsedGiB.flatMap { used in
+                        gpu.memoryTotalGiB.map { String(format: "%.2f GB", max(0, $0 - used)) }
+                    } ?? "Unknown",
                     valueColor: gpu.isAvailable ? TBColors.available : TBColors.textPrimary
                 )
                 Divider().overlay(TBColors.subtleBorder)
@@ -124,8 +128,9 @@ struct GPUInspectorView: View {
 
                 actionButton(
                     title: "Connect via SSH",
-                    subtitle: QuickSSHLauncher.sshCommand(for: snapshot.config),
-                    icon: "terminal"
+                    subtitle: QuickSSHLauncher.sshCommand(for: snapshot.config) ?? "Invalid SSH host",
+                    icon: "terminal",
+                    isDisabled: QuickSSHLauncher.sshCommand(for: snapshot.config) == nil
                 ) {
                     QuickSSHLauncher.openTerminalSSH(for: snapshot.config)
                 }
@@ -235,6 +240,7 @@ struct GPUInspectorView: View {
         case .available: return "Available"
         case .light: return "Light"
         case .busy: return "Busy"
+        case .unknown: return "Unknown"
         }
     }
 

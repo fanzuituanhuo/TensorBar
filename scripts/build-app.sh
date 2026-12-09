@@ -6,8 +6,15 @@ APP_NAME="TensorBar"
 APP_BUNDLE="${ROOT_DIR}/dist/${APP_NAME}.app"
 CONTENTS_DIR="${APP_BUNDLE}/Contents"
 MACOS_DIR="${CONTENTS_DIR}/MacOS"
+RESOURCES_DIR="${CONTENTS_DIR}/Resources"
+APP_ICON="${ROOT_DIR}/Resources/AppIcon.icns"
 
 cd "${ROOT_DIR}"
+
+if [[ ! -f "${APP_ICON}" ]]; then
+    echo "Error: app icon not found at ${APP_ICON}" >&2
+    exit 1
+fi
 
 echo "Building ${APP_NAME} (release)..."
 # shellcheck disable=SC2086
@@ -20,10 +27,11 @@ if [[ ! -f "${BIN_PATH}" ]]; then
 fi
 
 rm -rf "${APP_BUNDLE}"
-mkdir -p "${MACOS_DIR}"
+mkdir -p "${MACOS_DIR}" "${RESOURCES_DIR}"
 
 cp "${BIN_PATH}" "${MACOS_DIR}/${APP_NAME}"
 chmod +x "${MACOS_DIR}/${APP_NAME}"
+cp "${APP_ICON}" "${RESOURCES_DIR}/AppIcon.icns"
 
 cat > "${CONTENTS_DIR}/Info.plist" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -40,6 +48,8 @@ cat > "${CONTENTS_DIR}/Info.plist" <<'EOF'
     <string>6.0</string>
     <key>CFBundleName</key>
     <string>TensorBar</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon.icns</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
@@ -47,9 +57,7 @@ cat > "${CONTENTS_DIR}/Info.plist" <<'EOF'
     <key>CFBundleVersion</key>
     <string>1</string>
     <key>LSMinimumSystemVersion</key>
-    <string>14.0</string>
-    <key>LSUIElement</key>
-    <true/>
+    <string>26.4</string>
     <key>NSHighResolutionCapable</key>
     <true/>
 </dict>

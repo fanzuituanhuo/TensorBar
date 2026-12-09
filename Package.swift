@@ -4,7 +4,7 @@ import PackageDescription
 let package = Package(
     name: "TensorBar",
     platforms: [
-        .macOS(.v14)
+        .macOS("26.4")
     ],
     products: [
         .library(name: "TensorBarCore", targets: ["TensorBarCore"]),
