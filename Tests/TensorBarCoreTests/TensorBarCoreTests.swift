@@ -132,6 +132,193 @@ struct NvidiaSMIParserTests {
             _ = try NvidiaSMIParser.parse("NVIDIA-SMI has failed because it couldn't communicate with the NVIDIA driver.")
         }
     }
+
+    @Test("Parses compute processes and resolves GPU index and username from delimited output")
+    func parsesComputeProcessesAndUsers() throws {
+        let sample = """
+        0, GPU-11111111-2222-3333-4444-555555555550, NVIDIA GeForce RTX 4090, 100, 16076, 24564, 67, 359.0, 450.0
+        7, GPU-11111111-2222-3333-4444-555555555557, NVIDIA GeForce RTX 4090, 90, 9236, 24564, 70, 403.0, 450.0
+        ---TENSORBAR_APPS---
+        GPU-11111111-2222-3333-4444-555555555557, 33521, /opt/conda/bin/python, 9114
+        GPU-11111111-2222-3333-4444-555555555550, 28491, /usr/bin/python3, 15974
+        GPU-11111111-2222-3333-4444-555555555550, 29000, /usr/bin/python, [N/A]
+        ---TENSORBAR_APPS_STATUS---
+        0
+        ---TENSORBAR_USERS---
+        28491 user01
+        33521 user05
+        """
+
+        let snapshot = try NvidiaSMIParser.parseSnapshot(sample)
+        #expect(snapshot.gpus.count == 2)
+        #expect(snapshot.processes.count == 3)
+        #expect(snapshot.processQueryStatus == .available)
+
+        // Sorted by GPU index ascending, then VRAM descending
+        #expect(snapshot.processes[0].gpuIndex == 0)
+        #expect(snapshot.processes[0].pid == 28491)
+        #expect(snapshot.processes[0].username == "user01")
+        #expect(snapshot.processes[0].shortProcessName == "python3")
+        #expect(snapshot.processes[0].usedMemoryMiB == 15974)
+
+        // Missing user and N/A VRAM are preserved as nil without dropping the row
+        #expect(snapshot.processes[1].gpuIndex == 0)
+        #expect(snapshot.processes[1].pid == 29000)
+        #expect(snapshot.processes[1].username == nil)
+        #expect(snapshot.processes[1].usedMemoryMiB == nil)
+
+        #expect(snapshot.processes[2].gpuIndex == 7)
+        #expect(snapshot.processes[2].pid == 33521)
+        #expect(snapshot.processes[2].username == "user05")
+        #expect(snapshot.processes[2].shortProcessName == "python")
+        #expect(snapshot.processes[2].usedMemoryMiB == 9114)
+    }
+
+    @Test("GPU rows stay parseable when process and user sections never arrive")
+    func parsesGPUTelemetryWithoutSupplementalSections() throws {
+        let sample = """
+        0, GPU-11111111-2222-3333-4444-555555555550, NVIDIA GeForce RTX 4090, 0, 20, 24564, 33, 19.42, 450.00
+        """
+        let snapshot = try NvidiaSMIParser.parseSnapshot(sample)
+        #expect(snapshot.gpus.count == 1)
+        #expect(snapshot.processes.isEmpty)
+        // A missing process section must not read as "no processes running".
+        #expect(snapshot.processQueryStatus == .unavailable)
+    }
+
+    @Test("An empty process list is only trusted when the query reported success")
+    func distinguishesFailedQueryFromEmptyResult() throws {
+        let gpuLine = "0, GPU-11111111-2222-3333-4444-555555555550, NVIDIA GeForce RTX 4090, 0, 20, 24564, 33, 19.42, 450.00"
+
+        let succeeded = """
+        \(gpuLine)
+        ---TENSORBAR_APPS---
+        ---TENSORBAR_APPS_STATUS---
+        0
+        ---TENSORBAR_USERS---
+        """
+        let succeededSnapshot = try NvidiaSMIParser.parseSnapshot(succeeded)
+        #expect(succeededSnapshot.processes.isEmpty)
+        #expect(succeededSnapshot.processQueryStatus == .available)
+
+        let failed = """
+        \(gpuLine)
+        ---TENSORBAR_APPS---
+        ---TENSORBAR_APPS_STATUS---
+        1
+        ---TENSORBAR_USERS---
+        """
+        let failedSnapshot = try NvidiaSMIParser.parseSnapshot(failed)
+        #expect(failedSnapshot.processes.isEmpty)
+        #expect(failedSnapshot.processQueryStatus == .unavailable)
+    }
+
+    @Test("Places GPU telemetry before a bounded process and user lookup")
+    func supplementalQueriesHaveTheirOwnDeadline() {
+        let command = NvidiaSMIParser.queryCommand
+        let gpuRange = command.range(of: NvidiaSMIParser.gpuQueryCommand)
+        let doneRange = command.range(of: NvidiaSMIParser.gpusDoneSectionMarker)
+        let timeoutToken = "timeout \(NvidiaSMIParser.supplementalQueryTimeoutSeconds)"
+        let timeoutRange = command.range(of: timeoutToken)
+        let appsRange = command.range(of: NvidiaSMIParser.computeAppsQueryCommand)
+
+        #expect(gpuRange != nil)
+        #expect(doneRange != nil)
+        #expect(timeoutRange != nil)
+        #expect(appsRange != nil)
+        guard let gpuRange, let doneRange, let timeoutRange, let appsRange else { return }
+
+        #expect(gpuRange.lowerBound < doneRange.lowerBound)
+        #expect(doneRange.lowerBound < timeoutRange.lowerBound)
+        #expect(timeoutRange.lowerBound < appsRange.lowerBound)
+        #expect(command.contains("sleep \(NvidiaSMIParser.supplementalQueryTimeoutSeconds)"))
+    }
+
+    @Test("Reports the compute-apps exit status instead of swallowing it")
+    func reportsProcessQueryExitStatus() {
+        let command = NvidiaSMIParser.queryCommand
+        #expect(command.contains(NvidiaSMIParser.appsStatusSectionMarker))
+        #expect(command.contains("|| _tb_apps_rc=$?"))
+        #expect(!command.contains("\(NvidiaSMIParser.computeAppsQueryCommand) 2>/dev/null || true"))
+    }
+
+    @Test("Runs queryCommand cleanly under both sh and tcsh login shells")
+    func queryCommandWorksUnderShAndTcsh() throws {
+        let command = NvidiaSMIParser.queryCommand
+        #expect(command.hasPrefix("/bin/sh -c '"))
+        #expect(!command.contains("\n"))
+
+        let binDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tensorbar-shell-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: binDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: binDir) }
+
+        let stubNvidiaSMI = """
+        #!/bin/sh
+        case "$*" in
+          *--query-gpu=*)
+            echo "0, GPU-11111111-2222-3333-4444-555555555550, NVIDIA GeForce RTX 4090, 95, 16000, 24564, 68, 350.0, 450.0"
+            ;;
+          *--query-compute-apps=*)
+            echo "GPU-11111111-2222-3333-4444-555555555550, 28491, /usr/bin/python3, 15974"
+            ;;
+          *)
+            exit 1
+            ;;
+        esac
+        """
+        let stubPS = """
+        #!/bin/sh
+        echo "28491 alice"
+        """
+        let stubTimeout = """
+        #!/bin/sh
+        shift
+        exec "$@"
+        """
+
+        for (name, content) in [("nvidia-smi", stubNvidiaSMI), ("ps", stubPS), ("timeout", stubTimeout)] {
+            let url = binDir.appendingPathComponent(name)
+            try content.write(to: url, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+        }
+
+        let shells = ["/bin/sh", "/bin/tcsh"].filter { FileManager.default.isExecutableFile(atPath: $0) }
+        #expect(shells.contains("/bin/sh"))
+
+        for shell in shells {
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: shell)
+            proc.arguments = ["-c", command]
+            var env = ProcessInfo.processInfo.environment
+            env["PATH"] = "\(binDir.path):/usr/bin:/bin"
+            proc.environment = env
+
+            let stdoutPipe = Pipe()
+            let stderrPipe = Pipe()
+            proc.standardOutput = stdoutPipe
+            proc.standardError = stderrPipe
+
+            try proc.run()
+            proc.waitUntilExit()
+
+            let stdoutData = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
+            let stderrData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+            let stdout = String(decoding: stdoutData, as: UTF8.self)
+            let stderr = String(decoding: stderrData, as: UTF8.self)
+
+            #expect(proc.terminationStatus == 0, "shell \(shell) failed with stderr: \(stderr)")
+            let snapshot = try NvidiaSMIParser.parseSnapshot(stdout)
+            #expect(snapshot.gpus.count == 1)
+            #expect(snapshot.processQueryStatus == .available)
+            #expect(snapshot.processes.count == 1)
+            #expect(snapshot.processes[0].gpuIndex == 0)
+            #expect(snapshot.processes[0].pid == 28491)
+            #expect(snapshot.processes[0].username == "alice")
+            #expect(snapshot.processes[0].shortProcessName == "python3")
+            #expect(snapshot.processes[0].usedMemoryMiB == 15974)
+        }
+    }
 }
 
 @Suite("SSHConfigParser")
@@ -451,6 +638,76 @@ struct SSHCollectorOutputTests {
         // Give a wrongly launched child time to create its marker.
         try? await Task.sleep(for: .milliseconds(300))
         #expect(!FileManager.default.fileExists(atPath: marker.path))
+        #expect(await readersBecameIdle(readers))
+        #expect(readers.isIdle)
+    }
+
+    @Test("Keeps GPU telemetry when the process query hangs past the overall deadline")
+    func salvageGPUTelemetryWhenSupplementalQueryHangs() async throws {
+        let line = "0, GPU-11111111-2222-3333-4444-555555555550, NVIDIA GeForce RTX 4090, 0, 20, 24564, 33, 19.42, 450.00"
+        // A shell script starts instantly; a Python interpreter can take longer
+        // than the 1s deadline under parallel test load, emptying stdout.
+        let script = """
+        #!/bin/sh
+        printf '%s\\n%s\\n' '\(line)' '\(NvidiaSMIParser.gpusDoneSectionMarker)'
+        sleep 30
+        """
+        let executable = try makeExecutableScript(script)
+        defer { try? FileManager.default.removeItem(at: executable.deletingLastPathComponent()) }
+
+        let collector = SSHGPUCollector(
+            sshExecutablePath: executable.path,
+            connectTimeoutSeconds: 1,
+            commandTimeoutSeconds: 2
+        )
+        let readers = SSHReaderLease()
+
+        let started = ContinuousClock.now
+        let result = try await collector.collect(
+            from: ServerConfig(name: "lab", sshHost: "nct4090"),
+            readerLease: readers
+        )
+        let elapsed = started.duration(to: ContinuousClock.now)
+
+        #expect(result.gpus.count == 1)
+        #expect(result.gpus[0].uuid == "GPU-11111111-2222-3333-4444-555555555550")
+        #expect(result.processes.isEmpty)
+        // The supplemental section never finished, so the empty list is unknown.
+        #expect(result.processQueryStatus == .unavailable)
+        #expect(elapsed < .seconds(5))
+        #expect(await readersBecameIdle(readers))
+        #expect(readers.isIdle)
+    }
+
+    @Test("Fails with timedOut if the GPU query itself hangs before printing the completion marker")
+    func timesOutWhenGPUQueryHangsBeforeCompletionMarker() async throws {
+        let line = "0, GPU-11111111-2222-3333-4444-555555555550, NVIDIA GeForce RTX 4090, 0, 20, 24564, 33, 19.42, 450.00"
+        let script = """
+        #!/bin/sh
+        echo '\(line)'
+        sleep 30
+        """
+        let executable = try makeExecutableScript(script)
+        defer { try? FileManager.default.removeItem(at: executable.deletingLastPathComponent()) }
+
+        let collector = SSHGPUCollector(
+            sshExecutablePath: executable.path,
+            connectTimeoutSeconds: 1,
+            commandTimeoutSeconds: 1
+        )
+        let readers = SSHReaderLease()
+
+        var caughtTimeout = false
+        do {
+            _ = try await collector.collect(
+                from: ServerConfig(name: "lab", sshHost: "nct4090"),
+                readerLease: readers
+            )
+        } catch SSHCollectorError.timedOut(let seconds) {
+            caughtTimeout = (seconds == 1)
+        }
+
+        #expect(caughtTimeout)
         #expect(await readersBecameIdle(readers))
         #expect(readers.isIdle)
     }
@@ -886,6 +1143,38 @@ struct GPUStoreTests {
         #expect(store.servers[0].sshHost == "lab-01")
         #expect(store.servers[0].port == 22)
         await store.refreshAll()
+    }
+
+    @Test("Keeps an unavailable process query distinct from an empty process list")
+    func surfacesUnavailableProcessQuery() async throws {
+        let suiteName = "tensorbar.tests.processstatus.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let config = ServerConfig(name: "lab", sshHost: "lab")
+        defaults.set(try JSONEncoder().encode([config]), forKey: "tensorbar.servers.v1")
+
+        let collector = MockCollector { _ in
+            GPUCollectionResult(
+                gpus: [
+                    GPUInfo(index: 0, uuid: "GPU-aaaa-0000", name: "A100", utilizationPercent: 0, memoryUsedMiB: 20, memoryTotalMiB: 81920)
+                ],
+                processes: [],
+                processQueryStatus: .unavailable,
+                latencyMs: 30
+            )
+        }
+        let store = GPUStore(
+            collector: collector,
+            userDefaults: defaults,
+            sshHostsProvider: { [] }
+        )
+
+        await store.refreshAll()
+
+        #expect(store.snapshots.count == 1)
+        #expect(store.snapshots[0].processes.isEmpty)
+        #expect(store.snapshots[0].processQueryStatus == .unavailable)
     }
 
     @Test("Persists welcome screen on launch preference")

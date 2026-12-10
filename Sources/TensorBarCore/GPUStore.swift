@@ -302,10 +302,14 @@ public final class GPUStore {
     private func markLoading(serverID: UUID) {
         guard let idx = snapshots.firstIndex(where: { $0.id == serverID }) else { return }
         let existingGPUs = snapshots[idx].state.gpus
+        let existingProcesses = snapshots[idx].state.processes
+        let existingProcessQueryStatus = snapshots[idx].state.processQueryStatus
         let existingLastUpdated = snapshots[idx].state.lastUpdated
         let wasStale = snapshots[idx].state.isStale
         snapshots[idx].state = .loading(
             previousGPUs: existingGPUs.isEmpty ? nil : existingGPUs,
+            previousProcesses: existingProcesses,
+            previousProcessQueryStatus: existingProcessQueryStatus,
             lastUpdatedAt: existingLastUpdated,
             wasStale: wasStale
         )
@@ -317,16 +321,22 @@ public final class GPUStore {
         case .success(let collection):
             snapshots[idx].state = .connected(
                 gpus: collection.gpus,
+                processes: collection.processes,
+                processQueryStatus: collection.processQueryStatus,
                 updatedAt: collection.collectedAt,
                 latencyMs: collection.latencyMs
             )
             recordHistory(collection, for: serverID)
         case .failure(let error):
             let previous = snapshots[idx].state.gpus
+            let previousProcesses = snapshots[idx].state.processes
+            let previousProcessQueryStatus = snapshots[idx].state.processQueryStatus
             let previousLastUpdated = snapshots[idx].state.lastUpdated
             snapshots[idx].state = .error(
                 message: error.localizedDescription,
                 lastKnownGPUs: previous.isEmpty ? nil : previous,
+                lastKnownProcesses: previousProcesses,
+                lastKnownProcessQueryStatus: previousProcessQueryStatus,
                 lastUpdatedAt: previousLastUpdated,
                 failedAt: Date()
             )

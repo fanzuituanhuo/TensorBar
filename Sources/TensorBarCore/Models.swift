@@ -129,6 +129,59 @@ public struct GPUInfo: Identifiable, Sendable, Equatable, Codable {
     }
 }
 
+public struct GPUProcessInfo: Identifiable, Sendable, Equatable, Codable {
+    public let pid: Int
+    public let gpuUUID: String?
+    public let gpuIndex: Int?
+    public let username: String?
+    public let processName: String
+    public let usedMemoryMiB: Int?
+
+    public var id: String {
+        let gpuKey = gpuUUID ?? gpuIndex.map(String.init) ?? "unknown"
+        return "\(gpuKey)-\(pid)"
+    }
+
+    public init(
+        pid: Int,
+        gpuUUID: String? = nil,
+        gpuIndex: Int? = nil,
+        username: String? = nil,
+        processName: String,
+        usedMemoryMiB: Int? = nil
+    ) {
+        self.pid = pid
+        let trimmedUUID = gpuUUID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.gpuUUID = (trimmedUUID?.isEmpty == false) ? trimmedUUID : nil
+        self.gpuIndex = gpuIndex
+        let trimmedUser = username?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.username = (trimmedUser?.isEmpty == false) ? trimmedUser : nil
+        self.processName = processName.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.usedMemoryMiB = usedMemoryMiB
+    }
+
+    public var usedMemoryGiB: Double? {
+        usedMemoryMiB.map { Double($0) / 1024.0 }
+    }
+
+    /// Short display name for the process executable (strips leading path components).
+    public var shortProcessName: String {
+        guard !processName.isEmpty else { return "unknown" }
+        let lastComponent = (processName as NSString).lastPathComponent
+        return lastComponent.isEmpty ? processName : lastComponent
+    }
+}
+
+/// Whether the compute-process listing in a collection actually ran.
+/// `nvidia-smi --query-compute-apps` is best-effort: an empty list only means
+/// "no processes" when the query itself succeeded.
+public enum GPUProcessQueryStatus: String, Sendable, Equatable, Codable {
+    case available
+    case unavailable
+
+    public var isAvailable: Bool { self == .available }
+}
+
 public struct ServerConfig: Identifiable, Sendable, Equatable, Codable {
     public let id: UUID
     public var name: String
@@ -157,20 +210,67 @@ public struct ServerConfig: Identifiable, Sendable, Equatable, Codable {
 
 public enum ServerState: Sendable, Equatable {
     case idle
-    case loading(previousGPUs: [GPUInfo]?, lastUpdatedAt: Date?, wasStale: Bool)
-    case connected(gpus: [GPUInfo], updatedAt: Date, latencyMs: Int)
-    case error(message: String, lastKnownGPUs: [GPUInfo]?, lastUpdatedAt: Date?, failedAt: Date)
+    case loading(
+        previousGPUs: [GPUInfo]?,
+        previousProcesses: [GPUProcessInfo] = [],
+        previousProcessQueryStatus: GPUProcessQueryStatus = .available,
+        lastUpdatedAt: Date?,
+        wasStale: Bool
+    )
+    case connected(
+        gpus: [GPUInfo],
+        processes: [GPUProcessInfo] = [],
+        processQueryStatus: GPUProcessQueryStatus = .available,
+        updatedAt: Date,
+        latencyMs: Int
+    )
+    case error(
+        message: String,
+        lastKnownGPUs: [GPUInfo]?,
+        lastKnownProcesses: [GPUProcessInfo] = [],
+        lastKnownProcessQueryStatus: GPUProcessQueryStatus = .available,
+        lastUpdatedAt: Date?,
+        failedAt: Date
+    )
 
     public var gpus: [GPUInfo] {
         switch self {
         case .idle:
             return []
-        case .loading(let previous, _, _):
+        case .loading(let previous, _, _, _, _):
             return previous ?? []
-        case .connected(let gpus, _, _):
+        case .connected(let gpus, _, _, _, _):
             return gpus
-        case .error(_, let lastKnown, _, _):
+        case .error(_, let lastKnown, _, _, _, _):
             return lastKnown ?? []
+        }
+    }
+
+    public var processes: [GPUProcessInfo] {
+        switch self {
+        case .idle:
+            return []
+        case .loading(_, let previousProcesses, _, _, _):
+            return previousProcesses
+        case .connected(_, let processes, _, _, _):
+            return processes
+        case .error(_, _, let lastKnownProcesses, _, _, _):
+            return lastKnownProcesses
+        }
+    }
+
+    /// Whether the retained process list came from a successful query. An empty
+    /// list must not be read as "no processes" unless this is `.available`.
+    public var processQueryStatus: GPUProcessQueryStatus {
+        switch self {
+        case .idle:
+            return .available
+        case .loading(_, _, let status, _, _):
+            return status
+        case .connected(_, _, let status, _, _):
+            return status
+        case .error(_, _, _, let status, _, _):
+            return status
         }
     }
 
@@ -188,7 +288,7 @@ public enum ServerState: Sendable, Equatable {
         switch self {
         case .error:
             return true
-        case .loading(_, _, let wasStale):
+        case .loading(_, _, _, _, let wasStale):
             return wasStale
         case .idle, .connected:
             return false
@@ -196,7 +296,7 @@ public enum ServerState: Sendable, Equatable {
     }
 
     public var errorMessage: String? {
-        if case .error(let message, _, _, _) = self { return message }
+        if case .error(let message, _, _, _, _, _) = self { return message }
         return nil
     }
 
@@ -204,17 +304,17 @@ public enum ServerState: Sendable, Equatable {
         switch self {
         case .idle:
             return nil
-        case .loading(_, let lastUpdatedAt, _):
+        case .loading(_, _, _, let lastUpdatedAt, _):
             return lastUpdatedAt
-        case .connected(_, let updatedAt, _):
+        case .connected(_, _, _, let updatedAt, _):
             return updatedAt
-        case .error(_, _, let lastUpdatedAt, _):
+        case .error(_, _, _, _, let lastUpdatedAt, _):
             return lastUpdatedAt
         }
     }
 
     public var latencyMs: Int? {
-        if case .connected(_, _, let latencyMs) = self { return latencyMs }
+        if case .connected(_, _, _, _, let latencyMs) = self { return latencyMs }
         return nil
     }
 }
@@ -232,6 +332,13 @@ public struct ServerSnapshot: Identifiable, Sendable, Equatable {
 
     /// Raw GPU list (may contain cached readings when `isStale` is true).
     public var gpus: [GPUInfo] { state.gpus }
+
+    /// Compute processes reported by nvidia-smi (may contain cached readings when `isStale` is true).
+    public var processes: [GPUProcessInfo] { state.processes }
+
+    /// `.unavailable` means the last compute-process query failed or never ran,
+    /// so an empty `processes` list is unknown rather than "no processes".
+    public var processQueryStatus: GPUProcessQueryStatus { state.processQueryStatus }
 
     /// True when the latest collection failed and any retained GPUs are stale cache.
     public var isStale: Bool { state.isStale }

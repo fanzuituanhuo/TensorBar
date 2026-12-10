@@ -3,11 +3,21 @@ import Foundation
 
 public struct GPUCollectionResult: Sendable, Equatable {
     public let gpus: [GPUInfo]
+    public let processes: [GPUProcessInfo]
+    public let processQueryStatus: GPUProcessQueryStatus
     public let latencyMs: Int
     public let collectedAt: Date
 
-    public init(gpus: [GPUInfo], latencyMs: Int, collectedAt: Date = Date()) {
+    public init(
+        gpus: [GPUInfo],
+        processes: [GPUProcessInfo] = [],
+        processQueryStatus: GPUProcessQueryStatus = .available,
+        latencyMs: Int,
+        collectedAt: Date = Date()
+    ) {
         self.gpus = gpus
+        self.processes = processes
+        self.processQueryStatus = processQueryStatus
         self.latencyMs = latencyMs
         self.collectedAt = collectedAt
     }
@@ -86,25 +96,49 @@ public struct SSHGPUCollector: GPUCollector {
         let args = try sshArguments(for: server)
 
         let start = ContinuousClock.now
-        let output = try await runProcess(
+        let run = try await runProcess(
             executablePath: sshExecutablePath,
             arguments: args,
             timeoutSeconds: commandTimeoutSeconds,
             readerLease: readerLease
         )
         let elapsed = start.duration(to: ContinuousClock.now)
-        let latencyMs = Int(elapsed.components.seconds * 1000 + elapsed.components.attoseconds / 1_000_000_000_000_000)
+        let latencyMs = max(
+            Int(elapsed.components.seconds * 1000 + elapsed.components.attoseconds / 1_000_000_000_000_000),
+            1
+        )
 
-        guard output.exitCode == 0 else {
-            throw SSHCollectorError.sshFailed(exitCode: output.exitCode, stderr: output.stderr)
+        let snapshot: NvidiaSMISnapshot
+        if run.timedOut {
+            // Only salvage GPU rows on timeout when the remote script emitted the
+            // completion marker after `nvidia-smi --query-gpu` exited 0. A partial
+            // GPU list (for example hanging after GPU 0) must still fail as timedOut.
+            guard NvidiaSMIParser.hasCompleteGPUSection(run.output.stdout) else {
+                throw SSHCollectorError.timedOut(seconds: commandTimeoutSeconds)
+            }
+            do {
+                snapshot = try NvidiaSMIParser.parseSnapshot(run.output.stdout)
+            } catch {
+                throw SSHCollectorError.timedOut(seconds: commandTimeoutSeconds)
+            }
+        } else {
+            guard run.output.exitCode == 0 else {
+                throw SSHCollectorError.sshFailed(exitCode: run.output.exitCode, stderr: run.output.stderr)
+            }
+            do {
+                snapshot = try NvidiaSMIParser.parseSnapshot(run.output.stdout)
+            } catch {
+                throw SSHCollectorError.parseFailed(error)
+            }
         }
 
-        do {
-            let gpus = try NvidiaSMIParser.parse(output.stdout)
-            return GPUCollectionResult(gpus: gpus, latencyMs: max(latencyMs, 1), collectedAt: Date())
-        } catch {
-            throw SSHCollectorError.parseFailed(error)
-        }
+        return GPUCollectionResult(
+            gpus: snapshot.gpus,
+            processes: snapshot.processes,
+            processQueryStatus: snapshot.processQueryStatus,
+            latencyMs: latencyMs,
+            collectedAt: Date()
+        )
     }
 
     func sshArguments(for server: ServerConfig) throws -> [String] {
@@ -136,15 +170,20 @@ public struct SSHGPUCollector: GPUCollector {
         let stderr: String
     }
 
+    private struct CommandRunResult: Sendable {
+        let output: ProcessOutput
+        let timedOut: Bool
+    }
+
     private final class ProcessState: @unchecked Sendable {
         private let lock = NSLock()
         private var finished = false
-        private var pendingResult: Result<ProcessOutput, Error>?
-        private var continuation: CheckedContinuation<ProcessOutput, Error>?
+        private var pendingResult: Result<CommandRunResult, Error>?
+        private var continuation: CheckedContinuation<CommandRunResult, Error>?
 
         /// Registers the continuation. If a result (for example cancellation) was
         /// recorded before registration, it is delivered immediately.
-        func setContinuation(_ continuation: CheckedContinuation<ProcessOutput, Error>) {
+        func setContinuation(_ continuation: CheckedContinuation<CommandRunResult, Error>) {
             lock.lock()
             if finished, let result = pendingResult {
                 pendingResult = nil
@@ -156,7 +195,7 @@ public struct SSHGPUCollector: GPUCollector {
             lock.unlock()
         }
 
-        func resumeOnce(with result: Result<ProcessOutput, Error>) {
+        func resumeOnce(with result: Result<CommandRunResult, Error>) {
             lock.lock()
             guard !finished else {
                 lock.unlock()
@@ -419,7 +458,7 @@ public struct SSHGPUCollector: GPUCollector {
         arguments: [String],
         timeoutSeconds: Int,
         readerLease: SSHReaderLease
-    ) async throws -> ProcessOutput {
+    ) async throws -> CommandRunResult {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executablePath)
         process.arguments = arguments
@@ -450,10 +489,13 @@ public struct SSHGPUCollector: GPUCollector {
                     // finished. Until then the timeout must stay armed so a grandchild
                     // holding the pipe write ends cannot hang the collection forever.
                     timeoutBox.cancel()
-                    state.resumeOnce(with: .success(ProcessOutput(
-                        exitCode: exitCode,
-                        stdout: stdoutCapture.text(),
-                        stderr: stderrCapture.text()
+                    state.resumeOnce(with: .success(CommandRunResult(
+                        output: ProcessOutput(
+                            exitCode: exitCode,
+                            stdout: stdoutCapture.text(),
+                            stderr: stderrCapture.text()
+                        ),
+                        timedOut: false
                     )))
                 }
 
@@ -477,11 +519,20 @@ public struct SSHGPUCollector: GPUCollector {
                 let timeoutTask = Task {
                     try? await Task.sleep(for: .seconds(timeoutSeconds))
                     guard !Task.isCancelled else { return }
-                    // Record the terminal state before stopping readers. Their EOF callbacks
-                    // must not turn a timed-out collect into a successful one. Stopping the
-                    // launch gate also prevents a still-pending startup.
+                    // Record the timed-out output before stopping readers so a later EOF
+                    // cannot replace it with a completed run. Stopping the launch gate
+                    // also prevents a still-pending startup.
                     launchGate.stop()
-                    state.resumeOnce(with: .failure(SSHCollectorError.timedOut(seconds: timeoutSeconds)))
+                    // Capture whatever has already been drained. GPU telemetry is printed
+                    // first, so a hung supplemental query can still yield a usable snapshot.
+                    state.resumeOnce(with: .success(CommandRunResult(
+                        output: ProcessOutput(
+                            exitCode: -1,
+                            stdout: stdoutCapture.text(),
+                            stderr: stderrCapture.text()
+                        ),
+                        timedOut: true
+                    )))
                     stopReaders()
                     if process.isRunning {
                         process.terminate()

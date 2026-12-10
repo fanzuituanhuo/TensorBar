@@ -120,12 +120,25 @@ struct ServerDetailView: View {
                                 GPUCard(
                                     gpu: gpu,
                                     isSelected: activeGPU?.index == gpu.index,
-                                    isStale: snapshot.state.errorMessage != nil
+                                    isStale: snapshot.isStale
                                 ) {
                                     selectedGPUIndex = gpu.index
                                 }
                             }
                         }
+                    }
+                }
+
+                // Compute Processes Table
+                if !snapshot.gpus.isEmpty || !snapshot.processes.isEmpty {
+                    GPUProcessesTable(
+                        processes: displayedProcesses,
+                        processQueryStatus: snapshot.processQueryStatus,
+                        gpus: snapshot.gpus,
+                        selectedGPUIndex: activeGPU?.index,
+                        isStale: snapshot.isStale
+                    ) { gpuIndex in
+                        selectedGPUIndex = gpuIndex
                     }
                 }
 
@@ -234,6 +247,21 @@ struct ServerDetailView: View {
         guard !query.isEmpty else { return snapshot.gpus }
         return snapshot.gpus.filter {
             $0.name.lowercased().contains(query) || "gpu \($0.index)".contains(query) || "#\($0.index)".contains(query)
+        }
+    }
+
+    private var displayedProcesses: [GPUProcessInfo] {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !query.isEmpty else { return snapshot.processes }
+        return snapshot.processes.filter { process in
+            if let user = process.username, user.lowercased().contains(query) { return true }
+            if process.processName.lowercased().contains(query) { return true }
+            if String(process.pid).contains(query) { return true }
+            if let gpuIndex = process.gpuIndex,
+               ("gpu \(gpuIndex)".contains(query) || "#\(gpuIndex)".contains(query) || String(gpuIndex) == query) {
+                return true
+            }
+            return false
         }
     }
 
