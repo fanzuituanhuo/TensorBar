@@ -15,7 +15,6 @@ public final class GPUStore {
     private static let maxHistoryRetentionSeconds: TimeInterval = 24 * 60 * 60
     public static let maxWatchHistoryCount = 50
 
-    public private(set) var servers: [ServerConfig] = []
     public private(set) var snapshots: [ServerSnapshot] = []
     public private(set) var refreshIntervalSeconds: Int = 15
     public private(set) var theme: AppTheme = .system
@@ -65,10 +64,13 @@ public final class GPUStore {
         self.availableSSHHosts = sshHostsProvider()
 
         loadPreferences()
-        syncSnapshotsWithServers()
     }
 
     // MARK: - Computed Summaries
+
+    public var servers: [ServerConfig] {
+        snapshots.map(\.config)
+    }
 
     public var enabledSnapshots: [ServerSnapshot] {
         snapshots.filter { $0.config.isEnabled }
@@ -275,10 +277,10 @@ public final class GPUStore {
 
         let collector = self.collector
         let task = Task { [weak self] in
-            let outcome: Result<GPUCollectionResult, Error>
+            let outcome: Result<ServerSample, Error>
             do {
-                let result = try await collector.collect(from: server)
-                outcome = .success(result)
+                let sample = try await collector.collect(from: server)
+                outcome = .success(sample)
             } catch is CancellationError {
                 self?.finishInFlight(serverID: serverID, generation: generation)
                 return
@@ -426,9 +428,8 @@ public final class GPUStore {
                 isEnabled: true
             )
 
-            servers.append(config)
+            snapshots.append(ServerSnapshot(config: config))
             saveServers()
-            syncSnapshotsWithServers()
 
             Task {
                 await refresh(serverID: config.id)
@@ -465,7 +466,7 @@ public final class GPUStore {
         inFlightTasks[id] = nil
         isRefreshing = !inFlightTasks.isEmpty
 
-        servers.removeAll { $0.id == id }
+        snapshots.removeAll { $0.id == id }
         metricHistory[id] = nil
         watchEngine.reset(serverID: id)
         if watchSettings.rules.contains(where: { $0.serverID == id }) {
@@ -474,16 +475,14 @@ public final class GPUStore {
             setWatchSettings(next)
         }
         saveServers()
-        syncSnapshotsWithServers()
     }
 
     public func toggleServer(id: UUID) {
-        guard let idx = servers.firstIndex(where: { $0.id == id }) else { return }
-        servers[idx].isEnabled.toggle()
+        guard let idx = snapshots.firstIndex(where: { $0.id == id }) else { return }
+        snapshots[idx].config.isEnabled.toggle()
         saveServers()
-        syncSnapshotsWithServers()
 
-        if servers[idx].isEnabled {
+        if snapshots[idx].config.isEnabled {
             Task {
                 await refresh(serverID: id)
             }
@@ -514,20 +513,13 @@ public final class GPUStore {
         snapshots[idx].state = .loading(wasStale: snapshots[idx].state.isStale)
     }
 
-    private func apply(result: Result<GPUCollectionResult, Error>, for serverID: UUID) {
+    private func apply(result: Result<ServerSample, Error>, for serverID: UUID) {
         guard let idx = snapshots.firstIndex(where: { $0.id == serverID }) else { return }
         switch result {
-        case .success(let collection):
-            snapshots[idx].lastSample = ServerSample(
-                gpus: collection.gpus,
-                processes: collection.processes,
-                processQueryStatus: collection.processQueryStatus,
-                livePIDs: collection.livePIDs,
-                updatedAt: collection.collectedAt,
-                latencyMs: collection.latencyMs
-            )
+        case .success(let sample):
+            snapshots[idx].lastSample = sample
             snapshots[idx].state = .connected
-            recordHistory(collection, for: serverID)
+            recordHistory(sample, for: serverID)
             evaluateWatch(serverID: serverID, idx: idx)
         case .failure(let error):
             snapshots[idx].state = .error(
@@ -569,41 +561,21 @@ public final class GPUStore {
         }
     }
 
-    func applyDemoSnapshots(_ items: [(ServerConfig, GPUCollectionResult)]) {
-        servers = items.map(\.0)
-        snapshots = items.map { server, collection in
+    func applyDemoSnapshots(_ items: [(ServerConfig, ServerSample)]) {
+        snapshots = items.map { server, sample in
             ServerSnapshot(
                 config: server,
                 state: .connected,
-                lastSample: ServerSample(
-                    gpus: collection.gpus,
-                    processes: collection.processes,
-                    processQueryStatus: collection.processQueryStatus,
-                    livePIDs: collection.livePIDs,
-                    updatedAt: collection.collectedAt,
-                    latencyMs: collection.latencyMs
-                )
+                lastSample: sample
             )
         }
     }
 
-    private func syncSnapshotsWithServers() {
-        let existingByID = Dictionary(uniqueKeysWithValues: snapshots.map { ($0.id, ($0.state, $0.lastSample)) })
-        snapshots = servers.map { server in
-            let existing = existingByID[server.id]
-            return ServerSnapshot(
-                config: server,
-                state: existing?.0 ?? .idle,
-                lastSample: existing?.1
-            )
-        }
-    }
-
-    private func recordHistory(_ collection: GPUCollectionResult, for serverID: UUID) {
-        let cutoff = collection.collectedAt.addingTimeInterval(-Self.maxHistoryRetentionSeconds)
+    private func recordHistory(_ sample: ServerSample, for serverID: UUID) {
+        let cutoff = sample.updatedAt.addingTimeInterval(-Self.maxHistoryRetentionSeconds)
         var serverSeries = metricHistory[serverID] ?? [:]
 
-        for gpu in collection.gpus {
+        for gpu in sample.gpus {
             // Skip history points for GPUs that omit utilization/VRAM; charting a
             // fabricated zero would misreport an unknown reading as idle.
             guard let utilizationPercent = gpu.utilizationPercent,
@@ -614,7 +586,7 @@ public final class GPUStore {
             var samples = serverSeries[gpu.historyKey] ?? []
             samples.append(
                 GPUMetricSample(
-                    timestamp: collection.collectedAt,
+                    timestamp: sample.updatedAt,
                     utilizationPercent: utilizationPercent,
                     memoryRatio: memoryRatio,
                     memoryUsedGiB: memoryUsedGiB,
@@ -658,7 +630,7 @@ public final class GPUStore {
 
         if let data = userDefaults.data(forKey: Self.serversStorageKey),
            let decoded = try? JSONDecoder().decode([ServerConfig].self, from: data) {
-            servers = decoded
+            snapshots = decoded.map { ServerSnapshot(config: $0) }
         }
     }
 

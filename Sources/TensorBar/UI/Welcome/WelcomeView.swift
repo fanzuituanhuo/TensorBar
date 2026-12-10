@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 import TensorBarCore
 
@@ -10,14 +11,10 @@ struct WelcomeView: View {
 
     // Reference dark palette matching the TensorBar Setup visual spec
     private let bgColor = Color(red: 0.082, green: 0.086, blue: 0.102)          // #15161A
-    private let cardFill = Color(red: 0.137, green: 0.149, blue: 0.180)         // #23262E
-    private let cardBorder = Color(red: 0.400, green: 0.435, blue: 0.514)       // #666F83
     private let accentBlue = Color(red: 0.486, green: 0.631, blue: 0.980)       // #7CA1FA
     private let traceBlue = Color(red: 0.376, green: 0.490, blue: 0.776)        // #607DC6
     private let textPrimary = Color(red: 0.949, green: 0.957, blue: 0.973)      // #F2F4F8
     private let textSecondary = Color(red: 0.580, green: 0.612, blue: 0.675)    // #949CAC
-    private let pinGray = Color(red: 0.643, green: 0.671, blue: 0.729)          // #A4ABBA
-    private let barGray = Color(red: 0.788, green: 0.808, blue: 0.847)          // #C9CED8
 
     var body: some View {
         ZStack {
@@ -222,78 +219,13 @@ struct WelcomeView: View {
                 context.stroke(lowerRight, with: .color(traceColor), style: traceStyle)
             }
 
-            // Center TensorBar squircle chip emblem
-            tensorBarEmblem
+            // Center application icon (matches AppIcon.icns in the .app bundle)
+            Image(nsImage: NSApplication.shared.applicationIconImage)
+                .resizable()
+                .interpolation(.high)
+                .aspectRatio(contentMode: .fit)
+                .frame(width: 180, height: 180)
                 .scaleEffect(appeared ? 1.0 : 0.95)
-        }
-    }
-
-    private var tensorBarEmblem: some View {
-        ZStack {
-            // Outer squircle
-            RoundedRectangle(cornerRadius: 38, style: .continuous)
-                .fill(cardFill)
-                .frame(width: 160, height: 160)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 38, style: .continuous)
-                        .stroke(cardBorder.opacity(0.75), lineWidth: 1.5)
-                )
-
-            // 12 chip pins (3 per side)
-            Canvas { context, size in
-                let center = CGPoint(x: size.width / 2, y: size.height / 2)
-                let innerHalf: CGFloat = 43
-                let pinLength: CGFloat = 17
-                let offsets: [CGFloat] = [-22, 0, 22]
-                let style = StrokeStyle(lineWidth: 4.2, lineCap: .round)
-
-                var pins = Path()
-                for offset in offsets {
-                    // Top pins
-                    pins.move(to: CGPoint(x: center.x + offset, y: center.y - innerHalf))
-                    pins.addLine(to: CGPoint(x: center.x + offset, y: center.y - innerHalf - pinLength))
-                    // Bottom pins
-                    pins.move(to: CGPoint(x: center.x + offset, y: center.y + innerHalf))
-                    pins.addLine(to: CGPoint(x: center.x + offset, y: center.y + innerHalf + pinLength))
-                    // Left pins
-                    pins.move(to: CGPoint(x: center.x - innerHalf, y: center.y + offset))
-                    pins.addLine(to: CGPoint(x: center.x - innerHalf - pinLength, y: center.y + offset))
-                    // Right pins
-                    pins.move(to: CGPoint(x: center.x + innerHalf, y: center.y + offset))
-                    pins.addLine(to: CGPoint(x: center.x + innerHalf + pinLength, y: center.y + offset))
-                }
-                context.stroke(pins, with: .color(pinGray), style: style)
-            }
-            .frame(width: 160, height: 160)
-
-            // Inner chip die
-            RoundedRectangle(cornerRadius: 19, style: .continuous)
-                .fill(bgColor)
-                .frame(width: 82, height: 82)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 19, style: .continuous)
-                        .stroke(pinGray.opacity(0.9), lineWidth: 2.2)
-                )
-
-            // 4 vertical metric bars inside die
-            HStack(alignment: .bottom, spacing: 5.5) {
-                RoundedRectangle(cornerRadius: 4, style: .continuous)
-                    .fill(barGray)
-                    .frame(width: 10, height: 22)
-
-                RoundedRectangle(cornerRadius: 4, style: .continuous)
-                    .fill(barGray)
-                    .frame(width: 10, height: 36)
-
-                RoundedRectangle(cornerRadius: 4, style: .continuous)
-                    .fill(barGray)
-                    .frame(width: 10, height: 28)
-
-                RoundedRectangle(cornerRadius: 4, style: .continuous)
-                    .fill(accentBlue)
-                    .frame(width: 10, height: 50)
-            }
-            .padding(.top, 2)
         }
     }
 

@@ -903,9 +903,9 @@ private func expectCollectorError(_ expected: SSHCollectorError, _ body: () thro
 }
 
 private struct MockCollector: GPUCollector {
-    let handler: @Sendable (ServerConfig) async throws -> GPUCollectionResult
+    let handler: @Sendable (ServerConfig) async throws -> ServerSample
 
-    func collect(from server: ServerConfig) async throws -> GPUCollectionResult {
+    func collect(from server: ServerConfig) async throws -> ServerSample {
         try await handler(server)
     }
 }
@@ -929,7 +929,7 @@ struct GPUStoreTests {
             if shouldFail.get() {
                 throw MockError.unreachable
             }
-            return GPUCollectionResult(
+            return ServerSample(
                 gpus: [
                     GPUInfo(index: 0, uuid: "GPU-aaaa-0000", name: "NVIDIA GeForce RTX 4090", utilizationPercent: 0, memoryUsedMiB: 20, memoryTotalMiB: 24564),
                     GPUInfo(index: 1, uuid: "GPU-bbbb-1111", name: "NVIDIA GeForce RTX 4090", utilizationPercent: 95, memoryUsedMiB: 20000, memoryTotalMiB: 24564),
@@ -1017,7 +1017,7 @@ struct GPUStoreTests {
             if server.sshHost == "offline-host" {
                 throw MockError.unreachable
             }
-            return GPUCollectionResult(
+            return ServerSample(
                 gpus: [
                     GPUInfo(index: 0, uuid: "GPU-online", name: "A100", utilizationPercent: 10, memoryUsedMiB: 1024, memoryTotalMiB: 81920)
                 ],
@@ -1061,7 +1061,7 @@ struct GPUStoreTests {
         let callCounter = LockedCounter()
         let collector = MockCollector { _ in
             if callCounter.next() == 1 {
-                return GPUCollectionResult(
+                return ServerSample(
                     gpus: [
                         GPUInfo(index: 0, uuid: "GPU-alpha", name: "A100", utilizationPercent: 90, memoryUsedMiB: 70000, memoryTotalMiB: 81920),
                         GPUInfo(index: 1, uuid: "GPU-beta", name: "A100", utilizationPercent: 10, memoryUsedMiB: 1000, memoryTotalMiB: 81920)
@@ -1070,7 +1070,7 @@ struct GPUStoreTests {
                 )
             }
             // Driver restart reorders the same two physical cards.
-            return GPUCollectionResult(
+            return ServerSample(
                 gpus: [
                     GPUInfo(index: 0, uuid: "GPU-beta", name: "A100", utilizationPercent: 20, memoryUsedMiB: 2000, memoryTotalMiB: 81920),
                     GPUInfo(index: 1, uuid: "GPU-alpha", name: "A100", utilizationPercent: 80, memoryUsedMiB: 60000, memoryTotalMiB: 81920)
@@ -1129,7 +1129,7 @@ struct GPUStoreTests {
             if call == 1 {
                 // Simulate a slow older request that ignores cancellation and resolves late
                 await releaseFirstRequest.wait()
-                return GPUCollectionResult(
+                return ServerSample(
                     gpus: [
                         GPUInfo(index: 0, uuid: "GPU-old", name: "RTX 4090", utilizationPercent: 99, memoryUsedMiB: 24000, memoryTotalMiB: 24564)
                     ],
@@ -1137,7 +1137,7 @@ struct GPUStoreTests {
                 )
             } else {
                 // Newer fast request resolves immediately
-                return GPUCollectionResult(
+                return ServerSample(
                     gpus: [
                         GPUInfo(index: 0, uuid: "GPU-new", name: "RTX 4090", utilizationPercent: 0, memoryUsedMiB: 100, memoryTotalMiB: 24564)
                     ],
@@ -1188,14 +1188,14 @@ struct GPUStoreTests {
         let collector = MockCollector { server in
             if server.sshHost == "slow-host" {
                 await releaseSlowServer.wait()
-                return GPUCollectionResult(
+                return ServerSample(
                     gpus: [
                         GPUInfo(index: 0, uuid: "GPU-slow", name: "A100", utilizationPercent: 50, memoryUsedMiB: 40000, memoryTotalMiB: 81920)
                     ],
                     latencyMs: 2000
                 )
             } else {
-                let result = GPUCollectionResult(
+                let result = ServerSample(
                     gpus: [
                         GPUInfo(index: 0, uuid: "GPU-fast", name: "RTX 4090", utilizationPercent: 1, memoryUsedMiB: 100, memoryTotalMiB: 24564)
                     ],
@@ -1241,7 +1241,7 @@ struct GPUStoreTests {
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let collector = MockCollector { _ in
-            GPUCollectionResult(gpus: [], latencyMs: 1)
+            ServerSample(gpus: [], latencyMs: 1)
         }
         let store = GPUStore(
             collector: collector,
@@ -1269,7 +1269,7 @@ struct GPUStoreTests {
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let collector = MockCollector { _ in
-            GPUCollectionResult(
+            ServerSample(
                 gpus: [
                     GPUInfo(
                         index: 0,
@@ -1325,7 +1325,7 @@ struct GPUStoreTests {
         ) == 22)
 
         let collector = MockCollector { _ in
-            GPUCollectionResult(gpus: [], latencyMs: 1)
+            ServerSample(gpus: [], latencyMs: 1)
         }
 
         // Case 1: Add alias with omitted port first -> explicit 10708 is duplicate, explicit 22 is distinct.
@@ -1376,7 +1376,7 @@ struct GPUStoreTests {
         defaults.set(try JSONEncoder().encode([config]), forKey: "tensorbar.servers.v1")
 
         let collector = MockCollector { _ in
-            GPUCollectionResult(
+            ServerSample(
                 gpus: [
                     GPUInfo(index: 0, uuid: "GPU-aaaa-0000", name: "A100", utilizationPercent: 0, memoryUsedMiB: 20, memoryTotalMiB: 81920)
                 ],
@@ -1406,7 +1406,7 @@ struct GPUStoreTests {
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let store = GPUStore(
-            collector: MockCollector { _ in GPUCollectionResult(gpus: [], latencyMs: 1) },
+            collector: MockCollector { _ in ServerSample(gpus: [], latencyMs: 1) },
             userDefaults: defaults,
             sshHostsProvider: { [] },
             sshPortResolver: { _ in throw SSHPortResolutionError.timedOut }
@@ -1423,7 +1423,7 @@ struct GPUStoreTests {
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let store = GPUStore(
-            collector: MockCollector { _ in GPUCollectionResult(gpus: [], latencyMs: 1) },
+            collector: MockCollector { _ in ServerSample(gpus: [], latencyMs: 1) },
             userDefaults: defaults,
             sshHostsProvider: { [] },
             sshPortResolver: { _ in
@@ -1456,7 +1456,7 @@ struct GPUStoreTests {
         let callCounter = LockedCounter()
 
         let store = GPUStore(
-            collector: MockCollector { _ in GPUCollectionResult(gpus: [], latencyMs: 1) },
+            collector: MockCollector { _ in ServerSample(gpus: [], latencyMs: 1) },
             userDefaults: defaults,
             sshHostsProvider: { [] },
             sshPortResolver: { _ in
@@ -1497,7 +1497,7 @@ struct GPUStoreTests {
         let releaseResolver = AsyncGate()
 
         let store = GPUStore(
-            collector: MockCollector { _ in GPUCollectionResult(gpus: [], latencyMs: 1) },
+            collector: MockCollector { _ in ServerSample(gpus: [], latencyMs: 1) },
             userDefaults: defaults,
             sshHostsProvider: { [] },
             sshPortResolver: { _ in
@@ -1528,7 +1528,7 @@ struct GPUStoreTests {
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let store = GPUStore(
-            collector: MockCollector { _ in GPUCollectionResult(gpus: [], latencyMs: 10) },
+            collector: MockCollector { _ in ServerSample(gpus: [], latencyMs: 10) },
             userDefaults: defaults,
             sshHostsProvider: { [] }
         )
@@ -1538,7 +1538,7 @@ struct GPUStoreTests {
         #expect(store.showWelcomeOnLaunch == false)
 
         let reloaded = GPUStore(
-            collector: MockCollector { _ in GPUCollectionResult(gpus: [], latencyMs: 10) },
+            collector: MockCollector { _ in ServerSample(gpus: [], latencyMs: 10) },
             userDefaults: defaults,
             sshHostsProvider: { [] }
         )
@@ -2136,7 +2136,7 @@ struct GPUWatchStoreTests {
         defaults.set(try JSONEncoder().encode([config]), forKey: "tensorbar.servers.v1")
         let collector = MockCollector { _ in
             let busy = state.busy
-            return GPUCollectionResult(
+            return ServerSample(
                 gpus: [GPUInfo(index: 0, uuid: "G0", name: "RTX", utilizationPercent: busy ? 90 : 0,
                                memoryUsedMiB: busy ? 20000 : 10, memoryTotalMiB: 24576)],
                 processQueryStatus: .available,
@@ -2220,7 +2220,7 @@ struct GPUWatchStoreTests {
         let collector = MockCollector { _ in
             if failFlag.get() { throw MockError.unreachable }
             let busy = busyFlag.get()
-            return GPUCollectionResult(
+            return ServerSample(
                 gpus: [GPUInfo(index: 0, uuid: "G0", name: "RTX", utilizationPercent: busy ? 90 : 0,
                                memoryUsedMiB: busy ? 20000 : 10, memoryTotalMiB: 24576)],
                 processQueryStatus: .available,
@@ -2278,7 +2278,7 @@ struct GPUWatchStoreTests {
         defaults.set(try JSONEncoder().encode([config]), forKey: "tensorbar.servers.v1")
         let store = GPUStore(
             collector: MockCollector { _ in
-                GPUCollectionResult(
+                ServerSample(
                     gpus: [
                         GPUInfo(index: 0, uuid: "G0", name: "RTX", utilizationPercent: 100, memoryUsedMiB: 10, memoryTotalMiB: 100),
                         GPUInfo(index: 1, uuid: "G1", name: "RTX", utilizationPercent: 50, memoryUsedMiB: 10, memoryTotalMiB: 100)

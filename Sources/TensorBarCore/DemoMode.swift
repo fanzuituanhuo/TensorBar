@@ -9,14 +9,14 @@ public struct DemoGPUCollector: GPUCollector {
         self.servers = servers
     }
 
-    public func collect(from server: ServerConfig) async throws -> GPUCollectionResult {
+    public func collect(from server: ServerConfig) async throws -> ServerSample {
         if server.sshHost == "cluster-a100" {
-            return Self.clusterA100Result()
+            return Self.clusterA100Sample()
         }
-        return Self.lab4090Result()
+        return Self.lab4090Sample()
     }
 
-    private static func lab4090Result() -> GPUCollectionResult {
+    private static func lab4090Sample() -> ServerSample {
         let gpus: [GPUInfo] = [
             GPUInfo(index: 0, uuid: "GPU-DEMO-4090-00", name: "NVIDIA GeForce RTX 4090", utilizationPercent: 94, memoryUsedMiB: 19840, memoryTotalMiB: 24564, temperatureC: 72, powerDrawW: 388, powerLimitW: 450),
             GPUInfo(index: 1, uuid: "GPU-DEMO-4090-01", name: "NVIDIA GeForce RTX 4090", utilizationPercent: 87, memoryUsedMiB: 16420, memoryTotalMiB: 24564, temperatureC: 69, powerDrawW: 352, powerLimitW: 450),
@@ -67,7 +67,7 @@ public struct DemoGPUCollector: GPUCollector {
             )
         ]
 
-        return GPUCollectionResult(
+        return ServerSample(
             gpus: gpus,
             processes: processes,
             processQueryStatus: .available,
@@ -75,7 +75,7 @@ public struct DemoGPUCollector: GPUCollector {
         )
     }
 
-    private static func clusterA100Result() -> GPUCollectionResult {
+    private static func clusterA100Sample() -> ServerSample {
         let gpus: [GPUInfo] = [
             GPUInfo(index: 0, uuid: "GPU-DEMO-A100-00", name: "NVIDIA A100-SXM4-80GB", utilizationPercent: 91, memoryUsedMiB: 69120, memoryTotalMiB: 81920, temperatureC: 64, powerDrawW: 340, powerLimitW: 400),
             GPUInfo(index: 1, uuid: "GPU-DEMO-A100-01", name: "NVIDIA A100-SXM4-80GB", utilizationPercent: 89, memoryUsedMiB: 68800, memoryTotalMiB: 81920, temperatureC: 63, powerDrawW: 332, powerLimitW: 400),
@@ -98,7 +98,7 @@ public struct DemoGPUCollector: GPUCollector {
             )
         ]
 
-        return GPUCollectionResult(
+        return ServerSample(
             gpus: gpus,
             processes: processes,
             processQueryStatus: .available,
@@ -127,7 +127,7 @@ extension GPUStore {
             sshPortResolver: { _ in 22 }
         )
         store.setShowWelcomeOnLaunch(false)
-        let items = servers.map { ($0, DemoGPUCollector.result(for: $0)) }
+        let items = servers.map { ($0, DemoGPUCollector.sample(for: $0)) }
         store.applyDemoSnapshots(items)
         store.seedDemoHistory()
         store.seedDemoWatchHistory()
@@ -167,9 +167,9 @@ extension GPUStore {
     func seedDemoHistory(now: Date = Date()) {
         let wave: [Int] = [62, 68, 74, 71, 80, 85, 88, 84, 90, 92, 95, 91, 94]
         for snapshot in snapshots {
-            let result = DemoGPUCollector.result(for: snapshot.config)
+            let sample = DemoGPUCollector.sample(for: snapshot.config)
             var series: [String: [GPUMetricSample]] = [:]
-            for gpu in result.gpus {
+            for gpu in sample.gpus {
                 let base = gpu.utilizationPercent ?? 0
                 let ratio = gpu.memoryRatio ?? 0
                 let usedGiB = gpu.memoryUsedGiB ?? 0
@@ -191,7 +191,7 @@ extension GPUStore {
 }
 
 private extension DemoGPUCollector {
-    static func result(for server: ServerConfig) -> GPUCollectionResult {
-        server.sshHost == "cluster-a100" ? clusterA100Result() : lab4090Result()
+    static func sample(for server: ServerConfig) -> ServerSample {
+        server.sshHost == "cluster-a100" ? clusterA100Sample() : lab4090Sample()
     }
 }

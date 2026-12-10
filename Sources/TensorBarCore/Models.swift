@@ -288,7 +288,7 @@ public struct ServerSample: Sendable, Equatable {
         processes: [GPUProcessInfo] = [],
         processQueryStatus: GPUProcessQueryStatus = .available,
         livePIDs: Set<Int>? = nil,
-        updatedAt: Date,
+        updatedAt: Date = Date(),
         latencyMs: Int
     ) {
         self.gpus = gpus
@@ -334,7 +334,7 @@ public enum ServerState: Sendable, Equatable {
 }
 
 public struct ServerSnapshot: Identifiable, Sendable, Equatable {
-    public let config: ServerConfig
+    public var config: ServerConfig
     public var state: ServerState
     public var lastSample: ServerSample?
 

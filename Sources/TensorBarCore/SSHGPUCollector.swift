@@ -1,33 +1,8 @@
 import Darwin
 import Foundation
 
-public struct GPUCollectionResult: Sendable, Equatable {
-    public let gpus: [GPUInfo]
-    public let processes: [GPUProcessInfo]
-    public let processQueryStatus: GPUProcessQueryStatus
-    public let livePIDs: Set<Int>?
-    public let latencyMs: Int
-    public let collectedAt: Date
-
-    public init(
-        gpus: [GPUInfo],
-        processes: [GPUProcessInfo] = [],
-        processQueryStatus: GPUProcessQueryStatus = .available,
-        livePIDs: Set<Int>? = nil,
-        latencyMs: Int,
-        collectedAt: Date = Date()
-    ) {
-        self.gpus = gpus
-        self.processes = processes
-        self.processQueryStatus = processQueryStatus
-        self.livePIDs = livePIDs
-        self.latencyMs = latencyMs
-        self.collectedAt = collectedAt
-    }
-}
-
 public protocol GPUCollector: Sendable {
-    func collect(from server: ServerConfig) async throws -> GPUCollectionResult
+    func collect(from server: ServerConfig) async throws -> ServerSample
 }
 
 public enum SSHCollectorError: Error, LocalizedError, Sendable {
@@ -91,11 +66,11 @@ public struct SSHGPUCollector: GPUCollector {
         self.commandTimeoutSeconds = commandTimeoutSeconds
     }
 
-    public func collect(from server: ServerConfig) async throws -> GPUCollectionResult {
+    public func collect(from server: ServerConfig) async throws -> ServerSample {
         try await collect(from: server, readerLease: SSHReaderLease())
     }
 
-    func collect(from server: ServerConfig, readerLease: SSHReaderLease) async throws -> GPUCollectionResult {
+    func collect(from server: ServerConfig, readerLease: SSHReaderLease) async throws -> ServerSample {
         let args = try sshArguments(for: server)
 
         let start = ContinuousClock.now
@@ -140,13 +115,13 @@ public struct SSHGPUCollector: GPUCollector {
             }
         }
 
-        return GPUCollectionResult(
+        return ServerSample(
             gpus: snapshot.gpus,
             processes: snapshot.processes,
             processQueryStatus: snapshot.processQueryStatus,
             livePIDs: snapshot.livePIDs,
-            latencyMs: latencyMs,
-            collectedAt: Date()
+            updatedAt: Date(),
+            latencyMs: latencyMs
         )
     }
 
