@@ -5,7 +5,7 @@ struct OverviewView: View {
     let store: GPUStore
     let searchText: String
     let onSelectServer: (UUID, Int?) -> Void
-    let onOpenSettings: () -> Void
+    let onAddHost: () -> Void
     let onCopy: (String) -> Void
 
     private let kpiColumns = [
@@ -181,7 +181,7 @@ struct OverviewView: View {
             Text("Add an SSH host from ~/.ssh/config to monitor live GPU availability.")
                 .font(TBTypography.caption)
                 .foregroundStyle(TBColors.textSecondary)
-            Button("Add SSH Host", action: onOpenSettings)
+            Button("Add SSH Host", action: onAddHost)
                 .buttonStyle(.borderedProminent)
                 .controlSize(.regular)
         }

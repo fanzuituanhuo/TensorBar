@@ -867,7 +867,7 @@ private enum MockError: Error, LocalizedError {
 @MainActor
 struct GPUStoreTests {
     @Test("Refreshes servers, computes free count, and preserves stale GPUs on error")
-    func refreshAndStaleFallback() async {
+    func refreshAndStaleFallback() async throws {
         let suiteName = "tensorbar.tests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
         defer { defaults.removePersistentDomain(forName: suiteName) }
@@ -887,15 +887,26 @@ struct GPUStoreTests {
             )
         }
 
-        let store = GPUStore(
+        let freshStore = GPUStore(
             collector: collector,
             userDefaults: defaults,
             sshHostsProvider: { ["nct4090"] }
         )
 
-        // Auto-configured nct4090 from sshHostsProvider
+        // Discovered SSH hosts stay in availableSSHHosts without auto-adding any specific host.
+        #expect(freshStore.availableSSHHosts == ["nct4090"])
+        #expect(freshStore.servers.isEmpty)
+
+        let config = ServerConfig(name: "lab", sshHost: "lab")
+        defaults.set(try JSONEncoder().encode([config]), forKey: "tensorbar.servers.v1")
+
+        let store = GPUStore(
+            collector: collector,
+            userDefaults: defaults,
+            sshHostsProvider: { [] }
+        )
         #expect(store.servers.count == 1)
-        #expect(store.servers[0].sshHost == "nct4090")
+        #expect(store.servers[0].sshHost == "lab")
 
         await store.refreshAll()
 
@@ -991,7 +1002,7 @@ struct GPUStoreTests {
     }
 
     @Test("Keys history by GPU UUID so a reordered index never mixes two cards")
-    func historyFollowsUUIDAcrossIndexChanges() async {
+    func historyFollowsUUIDAcrossIndexChanges() async throws {
         let suiteName = "tensorbar.tests.history.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
         defer { defaults.removePersistentDomain(forName: suiteName) }
@@ -1017,12 +1028,15 @@ struct GPUStoreTests {
             )
         }
 
+        let config = ServerConfig(name: "lab", sshHost: "lab")
+        defaults.set(try JSONEncoder().encode([config]), forKey: "tensorbar.servers.v1")
+
         let store = GPUStore(
             collector: collector,
             userDefaults: defaults,
-            sshHostsProvider: { ["nct4090"] }
+            sshHostsProvider: { [] }
         )
-        let serverID = store.servers[0].id
+        let serverID = config.id
 
         await store.refresh(serverID: serverID)
         await store.refresh(serverID: serverID)
@@ -1050,7 +1064,7 @@ struct GPUStoreTests {
     }
 
     @Test("Drops older overlapping refresh result even if it finishes after a newer request")
-    func dropsOlderOverlappingRefreshResult() async {
+    func dropsOlderOverlappingRefreshResult() async throws {
         let suiteName = "tensorbar.tests.overlap.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
         defer { defaults.removePersistentDomain(forName: suiteName) }
@@ -1080,12 +1094,15 @@ struct GPUStoreTests {
             }
         }
 
+        let config = ServerConfig(name: "lab", sshHost: "lab")
+        defaults.set(try JSONEncoder().encode([config]), forKey: "tensorbar.servers.v1")
+
         let store = GPUStore(
             collector: collector,
             userDefaults: defaults,
-            sshHostsProvider: { ["nct4090"] }
+            sshHostsProvider: { [] }
         )
-        let serverID = store.servers[0].id
+        let serverID = config.id
 
         let slowTask = Task { await store.refreshAll() }
         // Yield so call 1 enters the collector

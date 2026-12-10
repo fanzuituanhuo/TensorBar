@@ -7,8 +7,7 @@ struct MenuBarPopoverView: View {
     let onOpenDashboard: () -> Void
 
     @State private var selectedServerID: UUID?
-    @State private var copiedToast: String?
-    @State private var toastTask: Task<Void, Never>?
+    @State private var toast: ToastMessage?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -26,19 +25,7 @@ struct MenuBarPopoverView: View {
         }
         .frame(width: 316)
         .background(TBColors.background)
-        .overlay(alignment: .top) {
-            if let copiedToast {
-                Text(copiedToast)
-                    .font(TBTypography.micro)
-                    .foregroundStyle(TBColors.background)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 4)
-                    .background(TBColors.available, in: Capsule())
-                    .padding(.top, 8)
-                    .transition(.move(edge: .top).combined(with: .opacity))
-            }
-        }
-        .animation(TBSpacing.transition, value: copiedToast)
+        .toast($toast, placement: .top(), style: .compact, duration: .seconds(1.5))
         .preferredColorScheme(store.theme.preferredColorScheme)
     }
 
@@ -281,13 +268,7 @@ struct MenuBarPopoverView: View {
 
     private func copyCommand(_ cmd: String) {
         QuickSSHLauncher.copyToClipboard(cmd)
-        toastTask?.cancel()
-        copiedToast = "Copied \(cmd)"
-        toastTask = Task {
-            try? await Task.sleep(for: .seconds(1.5))
-            guard !Task.isCancelled else { return }
-            copiedToast = nil
-        }
+        toast = ToastMessage("Copied \(cmd)")
     }
 }
 

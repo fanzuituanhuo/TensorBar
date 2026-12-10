@@ -14,8 +14,8 @@ struct WorkspaceView: View {
     @State private var selectedGPUIndex: Int? = 0
     @State private var selectedRange: ChartTimeRange = .oneHour
     @State private var searchText: String = ""
-    @State private var toastMessage: String?
-    @State private var toastTask: Task<Void, Never>?
+    @State private var toast: ToastMessage?
+    @State private var isPresentingAddHost: Bool = false
     @State private var hostWindow: NSWindow?
     @State private var isFullScreen: Bool = false
 
@@ -82,19 +82,14 @@ struct WorkspaceView: View {
                 .help(isFullScreen ? "Exit Full Screen (⌃⌘F)" : "Enter Full Screen (⌃⌘F)")
             }
         }
-        .overlay(alignment: .bottom) {
-            if let toastMessage {
-                Text(toastMessage)
-                    .font(TBTypography.label)
-                    .foregroundStyle(TBColors.background)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
-                    .background(TBColors.available, in: Capsule())
-                    .padding(.bottom, 36)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
+        .toast($toast)
+        .sheet(isPresented: $isPresentingAddHost) {
+            AddHostSheet(store: store) { added in
+                selection = .server(added.id)
+                selectedGPUIndex = 0
+                toast = ToastMessage("Added \(added.displayName)")
             }
         }
-        .animation(TBSpacing.transition, value: toastMessage)
         .onAppear {
             if case .overview = selection, store.servers.count == 1, let first = store.servers.first {
                 selection = .server(first.id)
@@ -146,11 +141,13 @@ struct WorkspaceView: View {
                 }
 
                 Button {
-                    selection = .settings
+                    isPresentingAddHost = true
                 } label: {
                     Label("Add Host", systemImage: "plus")
                         .font(TBTypography.caption)
                         .foregroundStyle(TBColors.textSecondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .padding(.vertical, 2)
@@ -183,8 +180,8 @@ struct WorkspaceView: View {
                                 selectedGPUIndex = gpuIndex
                             }
                         },
-                        onOpenSettings: {
-                            selection = .settings
+                        onAddHost: {
+                            isPresentingAddHost = true
                         },
                         onCopy: showToast
                     )
@@ -206,7 +203,7 @@ struct WorkspaceView: View {
                                 selection = .server(serverID)
                                 if let gpuIndex { selectedGPUIndex = gpuIndex }
                             },
-                            onOpenSettings: { selection = .settings },
+                            onAddHost: { isPresentingAddHost = true },
                             onCopy: showToast
                         )
                     }
@@ -336,12 +333,6 @@ struct WorkspaceView: View {
 
     private func showToast(_ text: String) {
         QuickSSHLauncher.copyToClipboard(text)
-        toastTask?.cancel()
-        toastMessage = "Copied \(text)"
-        toastTask = Task {
-            try? await Task.sleep(for: .seconds(1.8))
-            guard !Task.isCancelled else { return }
-            toastMessage = nil
-        }
+        toast = ToastMessage("Copied \(text)")
     }
 }

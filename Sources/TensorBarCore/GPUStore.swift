@@ -400,10 +400,6 @@ public final class GPUStore {
         if let data = userDefaults.data(forKey: Self.serversStorageKey),
            let decoded = try? JSONDecoder().decode([ServerConfig].self, from: data) {
             servers = decoded
-        } else if availableSSHHosts.contains("nct4090") {
-            // Auto-configure nct4090 on first launch if present in ~/.ssh/config
-            servers = [ServerConfig(name: "nct4090", sshHost: "nct4090")]
-            saveServers()
         }
     }
 

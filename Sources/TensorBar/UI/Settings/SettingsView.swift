@@ -58,7 +58,7 @@ struct SettingsView: View {
                         }
 
                         HStack(spacing: TBSpacing.sm) {
-                            TextField("SSH Host (e.g. nct4090 or user@host)", text: $sshHostInput)
+                            TextField("SSH Host (e.g. gpu-box or user@host)", text: $sshHostInput)
                                 .textFieldStyle(.roundedBorder)
                                 .font(TBTypography.body)
 
@@ -270,29 +270,11 @@ struct SettingsView: View {
     }
 
     private var draftDestination: SSHDestination? {
-        guard case .success(let port) = SSHDestination.parsePortText(portInput) else {
-            return nil
-        }
-        guard case .success(let destination) = SSHDestination.parse(host: sshHostInput, port: port) else {
-            return nil
-        }
-        return destination
+        SSHHostFormValidation.validate(host: sshHostInput, portText: portInput).destination
     }
 
     private var draftValidationMessage: String? {
-        switch SSHDestination.parsePortText(portInput) {
-        case .failure:
-            return "Port must be an integer from 1 to 65535."
-        case .success(let port):
-            switch SSHDestination.parse(host: sshHostInput, port: port) {
-            case .success, .failure(.emptyHost):
-                return nil
-            case .failure(.invalidHost):
-                return "Enter a hostname, IPv4 address, user@host, or [IPv6]."
-            case .failure(.invalidPort):
-                return "Port must be an integer from 1 to 65535."
-            }
-        }
+        SSHHostFormValidation.validate(host: sshHostInput, portText: portInput).errorMessage
     }
 
     private func addManualServer() {
