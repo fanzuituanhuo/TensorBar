@@ -8,7 +8,10 @@ struct ServerDetailView: View {
     @Binding var selectedProcessID: String?
     @Binding var selectedRange: ChartTimeRange
     let searchText: String
+    var highlightedGPUIndexes: Set<Int> = []
     let onCopy: (String) -> Void
+
+    @AppStorage("tensorbar.gpuHistoryExpanded") private var isHistoryExpanded = true
 
     private let kpiColumns = [
         GridItem(.flexible(), spacing: TBSpacing.md),
@@ -17,11 +20,21 @@ struct ServerDetailView: View {
         GridItem(.flexible(), spacing: TBSpacing.md)
     ]
 
-    private let gpuColumns = [
-        GridItem(.adaptive(minimum: 225), spacing: TBSpacing.md)
-    ]
-
     var body: some View {
+        ScrollViewReader { proxy in
+            content
+                .task(id: highlightedGPUIndexes) {
+                    guard let first = highlightedGPUIndexes.min() else { return }
+                    // Let a freshly shown host lay out its cards before scrolling.
+                    try? await Task.sleep(for: .milliseconds(150))
+                    withAnimation(TBSpacing.transition) {
+                        proxy.scrollTo(GPUCardGrid.cardID(first), anchor: .center)
+                    }
+                }
+        }
+    }
+
+    private var content: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: TBSpacing.xl) {
                 headerView
@@ -116,17 +129,15 @@ struct ServerDetailView: View {
                                 .padding(.vertical, TBSpacing.md)
                         }
                     } else {
-                        LazyVGrid(columns: gpuColumns, spacing: TBSpacing.md) {
-                            ForEach(displayedGPUs) { gpu in
-                                GPUCard(
-                                    gpu: gpu,
-                                    isSelected: activeGPU?.index == gpu.index,
-                                    isStale: snapshot.isStale
-                                ) {
-                                    selectedGPUIndex = gpu.index
-                                    selectedProcessID = nil
-                                }
-                            }
+                        GPUCardGrid(
+                            gpus: displayedGPUs,
+                            selectedIndex: activeGPU?.index,
+                            highlightedIndexes: highlightedGPUIndexes,
+                            isStale: snapshot.isStale
+                        ) { gpu in
+                            // Clicking the selected card again returns to the host context.
+                            selectedGPUIndex = (activeGPU?.index == gpu.index && selectedProcessID == nil) ? nil : gpu.index
+                            selectedProcessID = nil
                         }
                     }
                 }
@@ -146,23 +157,29 @@ struct ServerDetailView: View {
                     }
                 }
 
-                // Live Utilization Chart for Selected GPU
-                if let gpu = activeGPU {
+                // Utilization history: the selected GPU, or the host average
+                if !snapshot.gpus.isEmpty {
                     // One reference time for both the sample window and the chart domain.
                     let now = Date()
-                    let samples = store.history(
-                        for: snapshot.id,
-                        gpuID: gpu.historyKey,
-                        range: selectedRange,
-                        now: now
-                    )
-                    MetricChart(
-                        title: "GPU \(gpu.index) utilization",
-                        samples: samples,
-                        selectedRange: $selectedRange,
-                        currentValue: gpu.utilizationPercent,
-                        now: now
-                    )
+                    if let gpu = activeGPU {
+                        MetricChart(
+                            title: "GPU \(gpu.index) utilization",
+                            samples: store.history(for: snapshot.id, gpuID: gpu.historyKey, range: selectedRange, now: now),
+                            selectedRange: $selectedRange,
+                            currentValue: gpu.utilizationPercent,
+                            now: now,
+                            isExpanded: $isHistoryExpanded
+                        )
+                    } else {
+                        MetricChart(
+                            title: "Host average utilization",
+                            samples: store.hostAverageHistory(for: snapshot.id, range: selectedRange, now: now),
+                            selectedRange: $selectedRange,
+                            currentValue: averageUtilization,
+                            now: now,
+                            isExpanded: $isHistoryExpanded
+                        )
+                    }
                 }
             }
             .padding(TBSpacing.xl)
@@ -271,10 +288,15 @@ struct ServerDetailView: View {
         }
     }
 
+    /// `nil` means the host itself is the current context.
     private var activeGPU: GPUInfo? {
-        if let idx = selectedGPUIndex, let match = snapshot.gpus.first(where: { $0.index == idx }) {
-            return match
-        }
-        return snapshot.gpus.first
+        guard let idx = selectedGPUIndex else { return nil }
+        return snapshot.gpus.first { $0.index == idx }
+    }
+
+    private var averageUtilization: Int? {
+        let values = snapshot.gpus.compactMap(\.utilizationPercent)
+        guard !values.isEmpty, !snapshot.isStale else { return nil }
+        return Int((Double(values.reduce(0, +)) / Double(values.count)).rounded())
     }
 }

@@ -8,6 +8,13 @@ struct SettingsView: View {
 
     @Environment(\.openWindow) private var openWindow
     @State private var isPresentingAddHost = false
+    @State private var ruleEditor: RuleEditorRequest?
+
+    private struct RuleEditorRequest: Identifiable {
+        let id = UUID()
+        /// `nil` creates a new rule.
+        let rule: GPUWatchRule?
+    }
 
     var body: some View {
         ScrollView {
@@ -194,6 +201,9 @@ struct SettingsView: View {
                     }
                 }
 
+                // GPU Watch
+                settingsCard(title: "GPU WATCH") { watchCard }
+
                 // Availability Rules Reference
                 settingsCard(title: "AVAILABILITY HEURISTIC") {
                     HStack(spacing: TBSpacing.lg) {
@@ -211,7 +221,243 @@ struct SettingsView: View {
                 onHostAdded?(added)
             }
         }
+        .sheet(item: $ruleEditor) { editor in
+            WatchRuleEditorSheet(store: store, rule: editor.rule) { saved in
+                if editor.rule == nil {
+                    store.addWatchRule(saved)
+                } else {
+                    store.updateWatchRule(saved)
+                }
+            }
+        }
         .preferredColorScheme(store.theme.preferredColorScheme)
+    }
+
+    private var watch: GPUWatchSettings { store.watchSettings }
+
+    private func updateWatch(_ change: (inout GPUWatchSettings) -> Void) {
+        var next = store.watchSettings
+        change(&next)
+        store.setWatchSettings(next)
+    }
+
+    private func watchRow(
+        title: String,
+        subtitle: String,
+        isOn: Binding<Bool>,
+        disabled: Bool = false
+    ) -> some View {
+        HStack {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(TBTypography.cardTitle)
+                    .foregroundStyle(TBColors.textPrimary)
+                Text(subtitle)
+                    .font(TBTypography.caption)
+                    .foregroundStyle(TBColors.textSecondary)
+            }
+            Spacer()
+            Toggle("", isOn: isOn)
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .controlSize(.small)
+                .disabled(disabled)
+        }
+        .opacity(disabled ? 0.5 : 1)
+    }
+
+    @ViewBuilder
+    private var watchCard: some View {
+        let notifier = WatchNotifier.shared
+        VStack(alignment: .leading, spacing: TBSpacing.md) {
+            watchRow(
+                title: "Enable GPU Watch",
+                subtitle: "Send a macOS notification when a rule below triggers",
+                isOn: Binding(
+                    get: { watch.isEnabled },
+                    set: { on in
+                        updateWatch { $0.isEnabled = on }
+                        if on { Task { await notifier.requestAuthorizationIfNeeded() } }
+                    }
+                )
+            )
+
+            if watch.isEnabled, notifier.authorization == .denied {
+                Text("Notifications are turned off for TensorBar. Enable them in System Settings → Notifications.")
+                    .font(TBTypography.caption)
+                    .foregroundStyle(TBColors.warning)
+            } else if notifier.authorization == .unsupported {
+                Text("Notifications need the packaged TensorBar.app.")
+                    .font(TBTypography.caption)
+                    .foregroundStyle(TBColors.warning)
+            }
+
+            Divider().overlay(TBColors.subtleBorder)
+
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Rules")
+                        .font(TBTypography.cardTitle)
+                        .foregroundStyle(TBColors.textPrimary)
+                    Text("Each rule watches all hosts or one host, all GPUs or specific cards")
+                        .font(TBTypography.caption)
+                        .foregroundStyle(TBColors.textSecondary)
+                }
+                Spacer()
+                Button {
+                    ruleEditor = RuleEditorRequest(rule: nil)
+                } label: {
+                    Label("Add Rule", systemImage: "plus")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+
+            if watch.rules.isEmpty {
+                Text("No rules yet. Add one to start receiving alerts.")
+                    .font(TBTypography.caption)
+                    .foregroundStyle(TBColors.textTertiary)
+            } else {
+                VStack(spacing: TBSpacing.sm) {
+                    ForEach(watch.rules) { rule in
+                        ruleRow(rule)
+                    }
+                }
+                .opacity(watch.isEnabled ? 1 : 0.55)
+            }
+
+            Divider().overlay(TBColors.subtleBorder)
+
+            quietHoursSection
+
+            HStack {
+                Text("Recent alerts are listed under Alerts in the sidebar.")
+                    .font(TBTypography.caption)
+                    .foregroundStyle(TBColors.textTertiary)
+                Spacer()
+                Button("Send Test Notification") {
+                    Task { await notifier.sendTest() }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+        }
+    }
+
+    private func ruleRow(_ rule: GPUWatchRule) -> some View {
+        let serverName = rule.serverID.flatMap { id in store.servers.first { $0.id == id }?.displayName }
+        return HStack(spacing: TBSpacing.md) {
+            Toggle(
+                "",
+                isOn: Binding(
+                    get: { rule.isEnabled },
+                    set: { on in
+                        var next = rule
+                        next.isEnabled = on
+                        store.updateWatchRule(next)
+                    }
+                )
+            )
+            .labelsHidden()
+            .toggleStyle(.switch)
+            .controlSize(.small)
+
+            Image(systemName: rule.kind.iconName)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(rule.kind.tint)
+                .frame(width: 18)
+
+            VStack(alignment: .leading, spacing: 1) {
+                Text(rule.triggerSummary)
+                    .font(TBTypography.cardTitle)
+                    .foregroundStyle(rule.isEnabled ? TBColors.textPrimary : TBColors.textSecondary)
+                    .lineLimit(1)
+                Text(rule.scopeSummary(serverName: serverName))
+                    .font(TBTypography.caption)
+                    .foregroundStyle(TBColors.textTertiary)
+                    .lineLimit(1)
+            }
+
+            Spacer()
+
+            Button {
+                ruleEditor = RuleEditorRequest(rule: rule)
+            } label: {
+                Image(systemName: "pencil")
+                    .font(.system(size: 12))
+                    .foregroundStyle(TBColors.textSecondary)
+            }
+            .buttonStyle(.plain)
+            .help("Edit rule")
+
+            Button(role: .destructive) {
+                store.removeWatchRule(id: rule.id)
+            } label: {
+                Image(systemName: "trash")
+                    .font(.system(size: 12))
+                    .foregroundStyle(TBColors.textSecondary)
+            }
+            .buttonStyle(.plain)
+            .help("Delete rule")
+        }
+        .padding(.horizontal, TBSpacing.md)
+        .padding(.vertical, TBSpacing.sm)
+        .background(TBColors.background, in: RoundedRectangle(cornerRadius: TBSpacing.controlRadius, style: .continuous))
+        .contentShape(Rectangle())
+        .onTapGesture(count: 2) { ruleEditor = RuleEditorRequest(rule: rule) }
+    }
+
+    private var quietHoursSection: some View {
+        VStack(alignment: .leading, spacing: TBSpacing.sm) {
+            watchRow(
+                title: "Quiet hours",
+                subtitle: "Alerts in this window are only recorded in Recent Alerts, with no banner or sound",
+                isOn: Binding(
+                    get: { watch.quietHours.isEnabled },
+                    set: { on in updateWatch { $0.quietHours.isEnabled = on } }
+                )
+            )
+
+            HStack(spacing: TBSpacing.sm) {
+                Text("From")
+                    .font(TBTypography.caption)
+                    .foregroundStyle(TBColors.textSecondary)
+                DatePicker("From", selection: quietTimeBinding(\.startMinute), displayedComponents: .hourAndMinute)
+                    .labelsHidden()
+                    .datePickerStyle(.field)
+                Text("to")
+                    .font(TBTypography.caption)
+                    .foregroundStyle(TBColors.textSecondary)
+                DatePicker("To", selection: quietTimeBinding(\.endMinute), displayedComponents: .hourAndMinute)
+                    .labelsHidden()
+                    .datePickerStyle(.field)
+                if watch.quietHours.endMinute <= watch.quietHours.startMinute, watch.quietHours.startMinute != watch.quietHours.endMinute {
+                    Text("(next day)")
+                        .font(TBTypography.caption)
+                        .foregroundStyle(TBColors.textTertiary)
+                }
+                Spacer()
+            }
+            .disabled(!watch.quietHours.isEnabled)
+            .opacity(watch.quietHours.isEnabled ? 1 : 0.5)
+        }
+    }
+
+    /// Bridges minutes-after-midnight to a `Date` for `DatePicker`.
+    private func quietTimeBinding(_ keyPath: WritableKeyPath<GPUWatchQuietHours, Int>) -> Binding<Date> {
+        Binding(
+            get: {
+                let minute = watch.quietHours[keyPath: keyPath]
+                return Calendar.current.date(
+                    bySettingHour: minute / 60, minute: minute % 60, second: 0, of: Date()
+                ) ?? Date()
+            },
+            set: { date in
+                let parts = Calendar.current.dateComponents([.hour, .minute], from: date)
+                let minute = (parts.hour ?? 0) * 60 + (parts.minute ?? 0)
+                updateWatch { $0.quietHours[keyPath: keyPath] = minute }
+            }
+        )
     }
 
     private func settingsCard<Content: View>(title: String, @ViewBuilder content: () -> Content) -> some View {

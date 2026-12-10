@@ -15,10 +15,6 @@ struct OverviewView: View {
         GridItem(.flexible(), spacing: TBSpacing.md)
     ]
 
-    private let gpuColumns = [
-        GridItem(.adaptive(minimum: 220), spacing: TBSpacing.md)
-    ]
-
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: TBSpacing.xl) {
@@ -100,7 +96,7 @@ struct OverviewView: View {
         VStack(alignment: .leading, spacing: TBSpacing.md) {
             HStack(spacing: TBSpacing.sm) {
                 Button {
-                    onSelectServer(snapshot.id, snapshot.gpus.first?.index)
+                    onSelectServer(snapshot.id, nil)
                 } label: {
                     HStack(spacing: TBSpacing.sm) {
                         StatusIndicator(
@@ -155,16 +151,8 @@ struct OverviewView: View {
             }
 
             if !snapshot.gpus.isEmpty {
-                LazyVGrid(columns: gpuColumns, spacing: TBSpacing.md) {
-                    ForEach(snapshot.gpus) { gpu in
-                        GPUCard(
-                            gpu: gpu,
-                            isSelected: false,
-                            isStale: snapshot.isStale
-                        ) {
-                            onSelectServer(snapshot.id, gpu.index)
-                        }
-                    }
+                GPUCardGrid(gpus: snapshot.gpus, isStale: snapshot.isStale, minCardWidth: 220) { gpu in
+                    onSelectServer(snapshot.id, gpu.index)
                 }
             }
         }

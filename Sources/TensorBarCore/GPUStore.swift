@@ -10,7 +10,10 @@ public final class GPUStore {
     private static let refreshIntervalStorageKey = "tensorbar.refreshIntervalSeconds.v1"
     private static let themeStorageKey = "tensorbar.theme.v1"
     private static let showWelcomeOnLaunchStorageKey = "tensorbar.showWelcomeOnLaunch.v1"
+    private static let watchSettingsStorageKey = "tensorbar.watch.v1"
+    private static let watchHistoryStorageKey = "tensorbar.watch.history.v1"
     private static let maxHistoryRetentionSeconds: TimeInterval = 24 * 60 * 60
+    public static let maxWatchHistoryCount = 50
 
     public private(set) var servers: [ServerConfig] = []
     public private(set) var snapshots: [ServerSnapshot] = []
@@ -19,6 +22,17 @@ public final class GPUStore {
     public private(set) var showWelcomeOnLaunch: Bool = true
     public private(set) var isRefreshing: Bool = false
     public private(set) var availableSSHHosts: [String] = []
+    public private(set) var watchSettings = GPUWatchSettings()
+    /// Newest first, capped at `maxWatchHistoryCount`.
+    public private(set) var watchHistory: [GPUWatchRecord] = []
+    /// Alerts recorded since the history was last viewed.
+    public private(set) var unreadWatchCount: Int = 0
+
+    /// Called on the main actor with alerts that should be shown as banners.
+    /// Alerts produced during quiet hours are only recorded in `watchHistory`.
+    public var onWatchAlerts: (@MainActor ([GPUWatchRecord]) -> Void)?
+    private var watchEngine = GPUWatchEngine()
+    private let clock: @Sendable () -> Date
 
     /// In-memory time-series history keyed by server ID -> GPU history key -> samples.
     /// The history key is the GPU UUID (see `GPUInfo.historyKey`) so index reordering
@@ -41,11 +55,13 @@ public final class GPUStore {
         sshHostsProvider: () -> [String] = { SSHConfigParser.loadLocalSSHHosts() },
         sshPortResolver: @escaping @Sendable (String) async throws -> Int = { host in
             try await SSHConfigParser.resolveEffectivePortAsync(for: host)
-        }
+        },
+        clock: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.collector = collector
         self.userDefaults = userDefaults
         self.sshPortResolver = sshPortResolver
+        self.clock = clock
         self.availableSSHHosts = sshHostsProvider()
 
         loadPreferences()
@@ -132,9 +148,73 @@ public final class GPUStore {
         return samples.filter { $0.timestamp >= cutoff && $0.timestamp <= now }
     }
 
+    /// Mean utilization across all GPUs of a host. Every GPU of one collection shares
+    /// the same timestamp, so samples are grouped by it.
+    public func hostAverageHistory(
+        for serverID: UUID,
+        range: ChartTimeRange,
+        now: Date = Date()
+    ) -> [GPUMetricSample] {
+        guard let series = metricHistory[serverID], !series.isEmpty else { return [] }
+        let cutoff = now.addingTimeInterval(-range.durationSeconds)
+        let points = series.values.joined().filter { $0.timestamp >= cutoff && $0.timestamp <= now }
+        return Dictionary(grouping: points, by: \.timestamp)
+            .map { timestamp, group in
+                let count = Double(group.count)
+                return GPUMetricSample(
+                    timestamp: timestamp,
+                    utilizationPercent: Int((Double(group.reduce(0) { $0 + $1.utilizationPercent }) / count).rounded()),
+                    memoryRatio: group.reduce(0) { $0 + $1.memoryRatio } / count,
+                    memoryUsedGiB: group.reduce(0) { $0 + $1.memoryUsedGiB }
+                )
+            }
+            .sorted { $0.timestamp < $1.timestamp }
+    }
+
     public func setTheme(_ newTheme: AppTheme) {
         theme = newTheme
         userDefaults.set(newTheme.rawValue, forKey: Self.themeStorageKey)
+    }
+
+    public func setWatchSettings(_ settings: GPUWatchSettings) {
+        let wasEnabled = watchSettings.isEnabled
+        watchSettings = settings
+        if let data = try? JSONEncoder().encode(settings) {
+            userDefaults.set(data, forKey: Self.watchSettingsStorageKey)
+        }
+        // Re-baseline whenever rules are turned on so old state never fires.
+        if !settings.isEnabled || !wasEnabled {
+            watchEngine.resetAll()
+        }
+    }
+
+    public func addWatchRule(_ rule: GPUWatchRule) {
+        var next = watchSettings
+        next.rules.append(rule)
+        setWatchSettings(next)
+    }
+
+    public func updateWatchRule(_ rule: GPUWatchRule) {
+        guard let idx = watchSettings.rules.firstIndex(where: { $0.id == rule.id }) else { return }
+        var next = watchSettings
+        next.rules[idx] = rule
+        setWatchSettings(next)
+    }
+
+    public func removeWatchRule(id: UUID) {
+        var next = watchSettings
+        next.rules.removeAll { $0.id == id }
+        setWatchSettings(next)
+    }
+
+    public func markWatchHistorySeen() {
+        unreadWatchCount = 0
+    }
+
+    public func clearWatchHistory() {
+        watchHistory = []
+        unreadWatchCount = 0
+        userDefaults.removeObject(forKey: Self.watchHistoryStorageKey)
     }
 
     public func setShowWelcomeOnLaunch(_ enabled: Bool) {
@@ -387,6 +467,12 @@ public final class GPUStore {
 
         servers.removeAll { $0.id == id }
         metricHistory[id] = nil
+        watchEngine.reset(serverID: id)
+        if watchSettings.rules.contains(where: { $0.serverID == id }) {
+            var next = watchSettings
+            next.rules.removeAll { $0.serverID == id }
+            setWatchSettings(next)
+        }
         saveServers()
         syncSnapshotsWithServers()
     }
@@ -436,16 +522,49 @@ public final class GPUStore {
                 gpus: collection.gpus,
                 processes: collection.processes,
                 processQueryStatus: collection.processQueryStatus,
+                livePIDs: collection.livePIDs,
                 updatedAt: collection.collectedAt,
                 latencyMs: collection.latencyMs
             )
             snapshots[idx].state = .connected
             recordHistory(collection, for: serverID)
+            evaluateWatch(serverID: serverID, idx: idx)
         case .failure(let error):
             snapshots[idx].state = .error(
                 message: error.localizedDescription,
                 failedAt: Date()
             )
+        }
+    }
+
+    private func evaluateWatch(serverID: UUID, idx: Int) {
+        guard let sample = snapshots[idx].lastSample else { return }
+        guard watchSettings.isEnabled else {
+            watchEngine.reset(serverID: serverID)
+            return
+        }
+        let serverName = snapshots[idx].config.displayName
+        let events = watchEngine.evaluate(
+            serverID: serverID,
+            serverName: serverName,
+            sample: sample,
+            settings: watchSettings
+        )
+        guard !events.isEmpty else { return }
+        let now = clock()
+        let silenced = watchSettings.quietHours.contains(now)
+        let records = events.map {
+            GPUWatchRecord(event: $0, serverName: serverName, date: now, wasSilenced: silenced)
+        }
+        recordWatchAlerts(records)
+        if !silenced { onWatchAlerts?(records) }
+    }
+
+    func recordWatchAlerts(_ records: [GPUWatchRecord]) {
+        watchHistory = Array((records.reversed() + watchHistory).prefix(Self.maxWatchHistoryCount))
+        unreadWatchCount = min(unreadWatchCount + records.count, Self.maxWatchHistoryCount)
+        if let data = try? JSONEncoder().encode(watchHistory) {
+            userDefaults.set(data, forKey: Self.watchHistoryStorageKey)
         }
     }
 
@@ -459,6 +578,7 @@ public final class GPUStore {
                     gpus: collection.gpus,
                     processes: collection.processes,
                     processQueryStatus: collection.processQueryStatus,
+                    livePIDs: collection.livePIDs,
                     updatedAt: collection.collectedAt,
                     latencyMs: collection.latencyMs
                 )
@@ -523,6 +643,16 @@ public final class GPUStore {
 
         if userDefaults.object(forKey: Self.showWelcomeOnLaunchStorageKey) != nil {
             showWelcomeOnLaunch = userDefaults.bool(forKey: Self.showWelcomeOnLaunchStorageKey)
+        }
+
+        if let data = userDefaults.data(forKey: Self.watchSettingsStorageKey),
+           let decoded = try? JSONDecoder().decode(GPUWatchSettings.self, from: data) {
+            watchSettings = decoded
+        }
+
+        if let data = userDefaults.data(forKey: Self.watchHistoryStorageKey),
+           let decoded = try? JSONDecoder().decode([GPUWatchRecord].self, from: data) {
+            watchHistory = Array(decoded.prefix(Self.maxWatchHistoryCount))
         }
 
         if let data = userDefaults.data(forKey: Self.serversStorageKey),

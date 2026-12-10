@@ -278,6 +278,8 @@ public struct ServerSample: Sendable, Equatable {
     public let gpus: [GPUInfo]
     public let processes: [GPUProcessInfo]
     public let processQueryStatus: GPUProcessQueryStatus
+    /// PIDs reported as alive by `ps` on the host; `nil` when `ps` output was unavailable.
+    public let livePIDs: Set<Int>?
     public let updatedAt: Date
     public let latencyMs: Int
 
@@ -285,12 +287,14 @@ public struct ServerSample: Sendable, Equatable {
         gpus: [GPUInfo],
         processes: [GPUProcessInfo] = [],
         processQueryStatus: GPUProcessQueryStatus = .available,
+        livePIDs: Set<Int>? = nil,
         updatedAt: Date,
         latencyMs: Int
     ) {
         self.gpus = gpus
         self.processes = processes
         self.processQueryStatus = processQueryStatus
+        self.livePIDs = livePIDs
         self.updatedAt = updatedAt
         self.latencyMs = latencyMs
     }

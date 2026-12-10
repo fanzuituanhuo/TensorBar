@@ -5,6 +5,8 @@ struct GPUCard: View {
     let gpu: GPUInfo
     let isSelected: Bool
     var isStale: Bool = false
+    /// Briefly pulses the border, e.g. after jumping here from an alert.
+    var isHighlighted: Bool = false
     let onSelect: () -> Void
 
     @State private var isHovering = false
@@ -154,6 +156,18 @@ struct GPUCard: View {
                 RoundedRectangle(cornerRadius: TBSpacing.cardRadius, style: .continuous)
                     .stroke(isSelected ? TBColors.accent : TBColors.border, lineWidth: isSelected ? 1.5 : 1)
             )
+            .overlay {
+                if isHighlighted {
+                    RoundedRectangle(cornerRadius: TBSpacing.cardRadius, style: .continuous)
+                        .stroke(TBColors.warning, lineWidth: 2.5)
+                        .phaseAnimator([0.25, 1.0]) { ring, phase in
+                            ring.opacity(phase)
+                        } animation: { _ in
+                            .easeInOut(duration: 0.55)
+                        }
+                        .allowsHitTesting(false)
+                }
+            }
             .opacity(isStale ? 0.65 : 1.0)
             .animation(TBSpacing.transition, value: isSelected)
             .animation(TBSpacing.transition, value: isHovering)

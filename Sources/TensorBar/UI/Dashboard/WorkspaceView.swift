@@ -3,16 +3,23 @@ import TensorBarCore
 
 enum SidebarSelection: Hashable {
     case overview
+    case alerts
     case server(UUID)
     case settings
 }
 
 struct WorkspaceView: View {
     let store: GPUStore
+    private let notifier = WatchNotifier.shared
 
     @State private var selection: SidebarSelection? = .overview
-    @State private var selectedGPUIndex: Int? = 0
+    /// `nil` keeps the host itself as the inspector context.
+    @State private var selectedGPUIndex: Int?
+    /// GPU to select once a pending sidebar change lands; `onChange(of: selection)` would otherwise reset it.
+    @State private var pendingGPUIndex: Int??
     @State private var selectedProcessID: String?
+    @State private var highlightedGPUIndexes: Set<Int> = []
+    @State private var highlightTask: Task<Void, Never>?
     @State private var selectedRange: ChartTimeRange = .oneHour
     @State private var searchText: String = ""
     @State private var toast: ToastMessage?
@@ -90,8 +97,7 @@ struct WorkspaceView: View {
                 // does not match the current query stays hidden while the detail
                 // column already shows the new host.
                 searchText = ""
-                selection = .server(added.id)
-                selectedGPUIndex = 0
+                navigate(to: added.id, gpuIndex: nil)
                 toast = ToastMessage("Added \(added.displayName)")
             }
         }
@@ -99,15 +105,57 @@ struct WorkspaceView: View {
             if case .overview = selection, store.servers.count == 1, let first = store.servers.first {
                 selection = .server(first.id)
             }
+            if let request = notifier.pendingNavigation {
+                handle(request)
+            }
+        }
+        .onChange(of: notifier.pendingNavigation) { _, request in
+            if let request { handle(request) }
         }
         .onChange(of: selection) { _, newValue in
             selectedProcessID = nil
-            if case .server(let id) = newValue,
-               let snapshot = store.snapshots.first(where: { $0.id == id }) {
-                selectedGPUIndex = snapshot.gpus.first?.index
-            }
+            selectedGPUIndex = pendingGPUIndex ?? nil
+            pendingGPUIndex = nil
+            if newValue == .alerts { store.markWatchHistorySeen() }
+        }
+        .onChange(of: store.watchHistory.first?.id) { _, _ in
+            if selection == .alerts { store.markWatchHistorySeen() }
         }
         .preferredColorScheme(store.theme.preferredColorScheme)
+    }
+
+    // MARK: - Navigation
+
+    private func navigate(to serverID: UUID, gpuIndex: Int?) {
+        let target = SidebarSelection.server(serverID)
+        if selection != target {
+            pendingGPUIndex = .some(gpuIndex)
+            selection = target
+        }
+        selectedProcessID = nil
+        selectedGPUIndex = gpuIndex
+    }
+
+    private func handle(_ request: WatchNotifier.NavigationRequest) {
+        notifier.consumeNavigation(request)
+        open(request.target)
+    }
+
+    /// Jumps to an alert's host, selects its first GPU, and pulses every GPU it mentions.
+    private func open(_ target: GPUWatchTarget) {
+        guard store.servers.contains(where: { $0.id == target.serverID }) else {
+            toast = ToastMessage("That host is no longer configured")
+            return
+        }
+        searchText = ""
+        navigate(to: target.serverID, gpuIndex: target.gpuIndexes.first)
+        highlightTask?.cancel()
+        highlightedGPUIndexes = Set(target.gpuIndexes)
+        highlightTask = Task {
+            try? await Task.sleep(for: .seconds(4))
+            guard !Task.isCancelled else { return }
+            highlightedGPUIndexes = []
+        }
     }
 
     // MARK: - Sidebar
@@ -119,6 +167,11 @@ struct WorkspaceView: View {
                     Label("Overview", systemImage: "square.grid.2x2")
                         .font(TBTypography.body)
                 }
+                NavigationLink(value: SidebarSelection.alerts) {
+                    Label("Alerts", systemImage: store.watchSettings.isEnabled ? "bell" : "bell.slash")
+                        .font(TBTypography.body)
+                }
+                .badge(store.unreadWatchCount)
             }
 
             Section("SSH HOSTS") {
@@ -177,19 +230,12 @@ struct WorkspaceView: View {
             Group {
                 switch selection ?? .overview {
                 case .overview:
-                    OverviewView(
+                    overviewView
+                case .alerts:
+                    WatchHistoryView(
                         store: store,
-                        searchText: searchText,
-                        onSelectServer: { serverID, gpuIndex in
-                            selection = .server(serverID)
-                            if let gpuIndex {
-                                selectedGPUIndex = gpuIndex
-                            }
-                        },
-                        onAddHost: {
-                            isPresentingAddHost = true
-                        },
-                        onCopy: showToast
+                        onOpen: { open($0.target) },
+                        onOpenSettings: { selection = .settings }
                     )
                 case .server(let serverID):
                     if let snapshot = store.snapshots.first(where: { $0.id == serverID }) {
@@ -200,19 +246,11 @@ struct WorkspaceView: View {
                             selectedProcessID: $selectedProcessID,
                             selectedRange: $selectedRange,
                             searchText: searchText,
+                            highlightedGPUIndexes: highlightedGPUIndexes,
                             onCopy: showToast
                         )
                     } else {
-                        OverviewView(
-                            store: store,
-                            searchText: searchText,
-                            onSelectServer: { serverID, gpuIndex in
-                                selection = .server(serverID)
-                                if let gpuIndex { selectedGPUIndex = gpuIndex }
-                            },
-                            onAddHost: { isPresentingAddHost = true },
-                            onCopy: showToast
-                        )
+                        overviewView
                     }
                 case .settings:
                     SettingsView(store: store, compact: false) { added in
@@ -228,18 +266,43 @@ struct WorkspaceView: View {
         .background(TBColors.background)
     }
 
+    private var overviewView: some View {
+        OverviewView(
+            store: store,
+            searchText: searchText,
+            onSelectServer: { serverID, gpuIndex in
+                navigate(to: serverID, gpuIndex: gpuIndex)
+            },
+            onAddHost: { isPresentingAddHost = true },
+            onCopy: showToast
+        )
+    }
+
     // MARK: - Right Inspector Column
 
     @ViewBuilder
     private var inspectorColumnView: some View {
         if let snapshot = activeServerSnapshot {
-            let gpu = selectedGPU(in: snapshot)
-            GPUInspectorView(
+            // GPU and process selections belong to the selected server only.
+            let isSelectedServer = selection == .server(snapshot.id)
+            ServerInspectorView(
                 snapshot: snapshot,
-                selectedGPU: gpu,
-                selectedProcess: snapshot.processes.first { $0.id == selectedProcessID },
-                onCloseProcess: { selectedProcessID = nil },
+                selectedGPU: isSelectedServer ? selectedGPU(in: snapshot) : nil,
+                selectedProcess: isSelectedServer ? snapshot.processes.first { $0.id == selectedProcessID } : nil,
                 refreshIntervalSeconds: store.refreshIntervalSeconds,
+                onSelectHost: {
+                    if isSelectedServer {
+                        selectedGPUIndex = nil
+                        selectedProcessID = nil
+                    } else {
+                        navigate(to: snapshot.id, gpuIndex: nil)
+                    }
+                },
+                onSelectGPU: { index in navigate(to: snapshot.id, gpuIndex: index) },
+                onSelectProcess: { process in
+                    navigate(to: snapshot.id, gpuIndex: process.gpuIndex)
+                    selectedProcessID = process.id
+                },
                 onCopy: showToast,
                 onRefresh: {
                     Task { await store.refresh(serverID: snapshot.id) }
@@ -313,10 +376,8 @@ struct WorkspaceView: View {
     }
 
     private func selectedGPU(in snapshot: ServerSnapshot) -> GPUInfo? {
-        if let idx = selectedGPUIndex, let match = snapshot.gpus.first(where: { $0.index == idx }) {
-            return match
-        }
-        return snapshot.gpus.first
+        guard let idx = selectedGPUIndex else { return nil }
+        return snapshot.gpus.first { $0.index == idx }
     }
 
     private func statusTone(for snapshot: ServerSnapshot) -> TBStatusTone {

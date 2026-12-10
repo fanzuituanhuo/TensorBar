@@ -5,6 +5,7 @@ public struct GPUCollectionResult: Sendable, Equatable {
     public let gpus: [GPUInfo]
     public let processes: [GPUProcessInfo]
     public let processQueryStatus: GPUProcessQueryStatus
+    public let livePIDs: Set<Int>?
     public let latencyMs: Int
     public let collectedAt: Date
 
@@ -12,12 +13,14 @@ public struct GPUCollectionResult: Sendable, Equatable {
         gpus: [GPUInfo],
         processes: [GPUProcessInfo] = [],
         processQueryStatus: GPUProcessQueryStatus = .available,
+        livePIDs: Set<Int>? = nil,
         latencyMs: Int,
         collectedAt: Date = Date()
     ) {
         self.gpus = gpus
         self.processes = processes
         self.processQueryStatus = processQueryStatus
+        self.livePIDs = livePIDs
         self.latencyMs = latencyMs
         self.collectedAt = collectedAt
     }
@@ -141,6 +144,7 @@ public struct SSHGPUCollector: GPUCollector {
             gpus: snapshot.gpus,
             processes: snapshot.processes,
             processQueryStatus: snapshot.processQueryStatus,
+            livePIDs: snapshot.livePIDs,
             latencyMs: latencyMs,
             collectedAt: Date()
         )

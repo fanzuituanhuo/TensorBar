@@ -35,6 +35,11 @@ struct TensorBarApp: App {
         let isDemo = CommandLine.arguments.contains("--demo")
             || ProcessInfo.processInfo.environment["TENSORBAR_DEMO"] == "1"
         let gpuStore = isDemo ? GPUStore.makeDemo() : GPUStore()
+        if !isDemo {
+            // Created eagerly so a click on a notification that launched the app is not missed.
+            let notifier = WatchNotifier.shared
+            gpuStore.onWatchAlerts = { records in notifier.deliver(records) }
+        }
         gpuStore.startPolling()
         _store = State(initialValue: gpuStore)
     }
@@ -88,9 +93,17 @@ struct TensorBarApp: App {
                     appDelegate.openDashboard = { [openWindow] in
                         openWindow(id: Self.dashboardWindowID)
                     }
+                    let notifier = WatchNotifier.shared
+                    notifier.openDashboard = { [openWindow] in
+                        openWindow(id: Self.dashboardWindowID)
+                        NSApp.activate(ignoringOtherApps: true)
+                    }
+                    if notifier.pendingNavigation != nil {
+                        notifier.openDashboard?()
+                    }
                     guard !didCheckStartupPresentation else { return }
                     didCheckStartupPresentation = true
-                    if store.showWelcomeOnLaunch {
+                    if store.showWelcomeOnLaunch, notifier.pendingNavigation == nil {
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
                             openCenteredWindow(id: Self.welcomeWindowID)
                         }

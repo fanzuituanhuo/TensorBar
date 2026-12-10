@@ -1708,3 +1708,500 @@ struct DemoModeTests {
         #expect(!store.history(for: firstServer.id, gpuID: firstServer.gpus[0].historyKey, range: .oneHour).isEmpty)
     }
 }
+
+@Suite("GPU Watch")
+struct GPUWatchTests {
+    private let server = UUID()
+
+    private func sample(
+        util: Int, usedMiB: Int,
+        processes: [GPUProcessInfo] = [],
+        status: GPUProcessQueryStatus = .available
+    ) -> ServerSample {
+        ServerSample(
+            gpus: [GPUInfo(index: 0, uuid: "GPU-W0", name: "RTX", utilizationPercent: util, memoryUsedMiB: usedMiB, memoryTotalMiB: 24576)],
+            processes: processes,
+            processQueryStatus: status,
+            updatedAt: Date(),
+            latencyMs: 10
+        )
+    }
+
+    private func mine(_ pid: Int, elapsed: Int = 600) -> GPUProcessInfo {
+        GPUProcessInfo(pid: pid, gpuUUID: "GPU-W0", gpuIndex: 0, username: "me",
+                       processName: "python", usedMemoryMiB: 1000,
+                       elapsedSeconds: elapsed, command: "python train.py", isOwnedByLoginUser: true)
+    }
+
+    private func run(_ engine: inout GPUWatchEngine, _ s: ServerSample, _ settings: GPUWatchSettings, serverID: UUID? = nil) -> [GPUWatchEvent] {
+        engine.evaluate(serverID: serverID ?? server, serverName: "lab", sample: s, settings: settings)
+    }
+
+    private func watching(_ rules: GPUWatchRule...) -> GPUWatchSettings {
+        GPUWatchSettings(isEnabled: true, rules: rules)
+    }
+
+    @Test("Idle fires once after busy -> idle held for N samples, and not at startup")
+    func idleEdge() {
+        var engine = GPUWatchEngine()
+        let settings = watching(GPUWatchRule(kind: .gpuIdle, confirmSamples: 2))
+        // Already idle at launch: silent.
+        #expect(run(&engine, sample(util: 0, usedMiB: 10), settings).isEmpty)
+        #expect(run(&engine, sample(util: 0, usedMiB: 10), settings).isEmpty)
+        // Busy then idle.
+        #expect(run(&engine, sample(util: 90, usedMiB: 20000), settings).isEmpty)
+        #expect(run(&engine, sample(util: 0, usedMiB: 10), settings).isEmpty) // 1st confirm
+        let fired = run(&engine, sample(util: 0, usedMiB: 10), settings)
+        #expect(fired.count == 1)
+        #expect(fired.first?.kind == .gpuIdle)
+        // Stays idle: no repeat.
+        #expect(run(&engine, sample(util: 0, usedMiB: 10), settings).isEmpty)
+    }
+
+    @Test("A one-sample dip does not fire")
+    func idleDebounce() {
+        var engine = GPUWatchEngine()
+        let settings = watching(GPUWatchRule(kind: .gpuIdle, confirmSamples: 2))
+        _ = run(&engine, sample(util: 90, usedMiB: 20000), settings)
+        #expect(run(&engine, sample(util: 0, usedMiB: 10), settings).isEmpty)
+        #expect(run(&engine, sample(util: 90, usedMiB: 20000), settings).isEmpty)
+        #expect(run(&engine, sample(util: 0, usedMiB: 10), settings).isEmpty)
+    }
+
+    @Test("VRAM rule fires when free memory crosses the threshold")
+    func vramFree() {
+        var engine = GPUWatchEngine()
+        let settings = watching(GPUWatchRule(kind: .vramFree, vramFreeThresholdGiB: 20, confirmSamples: 1))
+        _ = run(&engine, sample(util: 90, usedMiB: 22000), settings) // 2.5 GB free
+        let events = run(&engine, sample(util: 50, usedMiB: 2000), settings) // ~22 GB free
+        #expect(events.map(\.kind) == [.vramFree])
+    }
+
+    @Test("My process exit fires after confirmation; others' processes and missing data do not")
+    func processExit() {
+        var engine = GPUWatchEngine()
+        let settings = watching(GPUWatchRule(kind: .processExit, confirmSamples: 2))
+        let other = GPUProcessInfo(pid: 9, gpuUUID: "GPU-W0", gpuIndex: 0, username: "bob",
+                                   processName: "python", isOwnedByLoginUser: false)
+        _ = run(&engine, sample(util: 90, usedMiB: 1000, processes: [mine(100), other]), settings)
+
+        // Listing failed: absence proves nothing.
+        #expect(run(&engine, sample(util: 90, usedMiB: 1000, status: .unavailable), settings).isEmpty)
+        #expect(run(&engine, sample(util: 90, usedMiB: 1000, status: .unavailable), settings).isEmpty)
+
+        // Gone for one sample: not yet. Gone for two: fires.
+        #expect(run(&engine, sample(util: 0, usedMiB: 10, processes: [other]), settings).isEmpty)
+        let events = run(&engine, sample(util: 0, usedMiB: 10, processes: [other]), settings)
+        #expect(events.count == 1)
+        #expect(events.first?.kind == .processExit)
+        #expect(events.first?.body.contains("PID 100") == true)
+        #expect(events.first?.pid == 100)
+        #expect(events.first?.gpuIndexes == [0])
+        // The other user's process leaving never notifies.
+        #expect(run(&engine, sample(util: 0, usedMiB: 10), settings).isEmpty)
+    }
+
+    @Test("Reused PID with a smaller elapsed time counts as the old process exiting")
+    func pidReuse() {
+        var engine = GPUWatchEngine()
+        let settings = watching(GPUWatchRule(kind: .processExit, confirmSamples: 2))
+        _ = run(&engine, sample(util: 90, usedMiB: 1000, processes: [mine(100, elapsed: 5000)]), settings)
+        let events = run(&engine, sample(util: 90, usedMiB: 1000, processes: [mine(100, elapsed: 30)]), settings)
+        #expect(events.map(\.kind) == [.processExit])
+    }
+
+    @Test("Disabled settings are silent and clear the baseline")
+    func disabled() {
+        var engine = GPUWatchEngine()
+        var settings = watching(GPUWatchRule(kind: .gpuIdle, confirmSamples: 1))
+        _ = run(&engine, sample(util: 90, usedMiB: 20000), settings)
+        settings.isEnabled = false
+        #expect(run(&engine, sample(util: 0, usedMiB: 10), settings).isEmpty)
+        settings.isEnabled = true
+        // Baseline was cleared, so an already-idle GPU does not fire on re-enable.
+        #expect(run(&engine, sample(util: 0, usedMiB: 10), settings).isEmpty)
+    }
+
+    @Test("Version 1 global switches migrate into equivalent rules")
+    func legacyMigration() throws {
+        let json = #"{"isEnabled":true,"notifyGPUIdle":false,"notifyVRAMFree":true,"vramFreeThresholdGiB":60,"notifyMyProcessExit":true,"confirmSamples":99}"#
+        let decoded = try JSONDecoder().decode(GPUWatchSettings.self, from: Data(json.utf8))
+        #expect(decoded.isEnabled)
+        #expect(decoded.rules.map(\.kind) == [.gpuIdle, .vramFree, .processExit])
+        #expect(decoded.rules.map(\.isEnabled) == [false, true, true])
+        #expect(decoded.rules[1].vramFreeThresholdGiB == 60)
+        #expect(decoded.rules.allSatisfy { $0.confirmSamples == 5 })
+        #expect(!decoded.quietHours.isEnabled)
+
+        // Re-encoding writes the new shape, which decodes back unchanged.
+        let roundTrip = try JSONDecoder().decode(GPUWatchSettings.self, from: JSONEncoder().encode(decoded))
+        #expect(roundTrip == decoded)
+    }
+
+    @Test("A rule scoped to one host ignores other hosts")
+    func hostScope() {
+        var engine = GPUWatchEngine()
+        let other = UUID()
+        let settings = watching(GPUWatchRule(kind: .gpuIdle, serverID: server, confirmSamples: 1))
+        _ = run(&engine, sample(util: 90, usedMiB: 20000), settings, serverID: other)
+        #expect(run(&engine, sample(util: 0, usedMiB: 10), settings, serverID: other).isEmpty)
+        _ = run(&engine, sample(util: 90, usedMiB: 20000), settings)
+        #expect(run(&engine, sample(util: 0, usedMiB: 10), settings).map(\.kind) == [.gpuIdle])
+    }
+
+    @Test("A rule scoped to specific GPUs only reports those cards")
+    func gpuScope() {
+        func twoGPUs(busy: Bool) -> ServerSample {
+            ServerSample(
+                gpus: [
+                    GPUInfo(index: 0, uuid: "G0", name: "A100", utilizationPercent: busy ? 90 : 0, memoryUsedMiB: busy ? 70000 : 10, memoryTotalMiB: 81920),
+                    GPUInfo(index: 1, uuid: "G1", name: "A100", utilizationPercent: busy ? 90 : 0, memoryUsedMiB: busy ? 70000 : 10, memoryTotalMiB: 81920)
+                ],
+                processes: [], processQueryStatus: .available, updatedAt: Date(), latencyMs: 1
+            )
+        }
+        var engine = GPUWatchEngine()
+        let settings = watching(GPUWatchRule(kind: .vramFree, gpuIndexes: [1], vramFreeThresholdGiB: 60, confirmSamples: 1))
+        _ = run(&engine, twoGPUs(busy: true), settings)
+        let events = run(&engine, twoGPUs(busy: false), settings)
+        #expect(events.count == 1)
+        #expect(events.first?.gpuIndexes == [1])
+        #expect(events.first?.title == "≥ 60 GB VRAM free")
+    }
+
+    @Test("Process exit rules can filter by command keyword")
+    func commandKeyword() {
+        var engine = GPUWatchEngine()
+        let settings = watching(GPUWatchRule(kind: .processExit, commandKeyword: "TRAIN_LLM", confirmSamples: 1))
+        let llm = GPUProcessInfo(pid: 1, gpuUUID: "GPU-W0", gpuIndex: 0, username: "me", processName: "python",
+                                 elapsedSeconds: 100, command: "deepspeed train_llm.py --zero 2", isOwnedByLoginUser: true)
+        _ = run(&engine, sample(util: 90, usedMiB: 1000, processes: [llm, mine(2)]), settings)
+        let events = run(&engine, sample(util: 0, usedMiB: 10), settings)
+        #expect(events.map(\.pid) == [1])
+    }
+
+    @Test("Editing a rule re-baselines it")
+    func editRebaselines() {
+        var engine = GPUWatchEngine()
+        var rule = GPUWatchRule(kind: .gpuIdle, confirmSamples: 1)
+        _ = run(&engine, sample(util: 90, usedMiB: 20000), watching(rule))
+        rule.confirmSamples = 2
+        // The edited rule never saw the GPU busy, so idle is the starting state.
+        #expect(run(&engine, sample(util: 0, usedMiB: 10), watching(rule)).isEmpty)
+        #expect(run(&engine, sample(util: 0, usedMiB: 10), watching(rule)).isEmpty)
+    }
+
+    @Test("Each rule fires independently")
+    func multipleRules() {
+        var engine = GPUWatchEngine()
+        let settings = watching(
+            GPUWatchRule(kind: .gpuIdle, confirmSamples: 1),
+            GPUWatchRule(isEnabled: false, kind: .gpuIdle, confirmSamples: 1),
+            GPUWatchRule(kind: .vramFree, vramFreeThresholdGiB: 20, confirmSamples: 1)
+        )
+        _ = run(&engine, sample(util: 90, usedMiB: 20000), settings)
+        let events = run(&engine, sample(util: 0, usedMiB: 10), settings)
+        #expect(events.map(\.kind) == [.gpuIdle, .vramFree])
+    }
+
+    @Test("Quiet hours handle same-day and overnight windows")
+    func quietHours() {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "UTC")!
+        func at(_ hour: Int, _ minute: Int = 0) -> Date {
+            calendar.date(from: DateComponents(year: 2026, month: 1, day: 1, hour: hour, minute: minute))!
+        }
+        let night = GPUWatchQuietHours(isEnabled: true, startMinute: 22 * 60, endMinute: 7 * 60)
+        #expect(night.contains(at(23), calendar: calendar))
+        #expect(night.contains(at(3), calendar: calendar))
+        #expect(!night.contains(at(7), calendar: calendar))
+        #expect(!night.contains(at(12), calendar: calendar))
+
+        let morning = GPUWatchQuietHours(isEnabled: true, startMinute: 0, endMinute: 8 * 60)
+        #expect(morning.contains(at(0), calendar: calendar))
+        #expect(morning.contains(at(7, 59), calendar: calendar))
+        #expect(!morning.contains(at(8), calendar: calendar))
+
+        #expect(!GPUWatchQuietHours(isEnabled: false).contains(at(3), calendar: calendar))
+        #expect(!GPUWatchQuietHours(isEnabled: true, startMinute: 60, endMinute: 60).contains(at(1), calendar: calendar))
+    }
+
+    @Test("Notification target round-trips through userInfo")
+    func targetUserInfo() {
+        let target = GPUWatchTarget(serverID: server, gpuIndexes: [2, 3])
+        let info = target.userInfo.reduce(into: [AnyHashable: Any]()) { $0[$1.key] = $1.value }
+        #expect(GPUWatchTarget(userInfo: info) == target)
+        #expect(GPUWatchTarget(userInfo: [:]) == nil)
+    }
+
+    @Test("GPU index lists collapse consecutive runs")
+    func indexFormatting() {
+        #expect(GPUWatchRule.formatIndexes([3, 0, 1, 2, 6]) == "0–3, 6")
+        #expect(GPUWatchRule.formatIndexes([0, 1]) == "0, 1")
+        #expect(GPUWatchRule.formatIndexes([]) == "")
+    }
+
+    @Test("Distinguishes releasing GPU from actually exiting via livePIDs")
+    func releasedGPUvsExited() {
+        var engine = GPUWatchEngine()
+        let settings = watching(GPUWatchRule(kind: .processExit, confirmSamples: 1))
+        let p1 = mine(100)
+        let p2 = mine(101)
+        _ = run(&engine, ServerSample(
+            gpus: [GPUInfo(index: 0, uuid: "GPU-W0", name: "RTX", utilizationPercent: 90, memoryUsedMiB: 1000, memoryTotalMiB: 24576)],
+            processes: [p1, p2],
+            processQueryStatus: .available,
+            livePIDs: [100, 101, 999],
+            updatedAt: Date(),
+            latencyMs: 10
+        ), settings)
+
+        // PID 100 is still alive in ps (only released GPU); PID 101 is gone from ps (truly exited).
+        let events = run(&engine, ServerSample(
+            gpus: [GPUInfo(index: 0, uuid: "GPU-W0", name: "RTX", utilizationPercent: 0, memoryUsedMiB: 10, memoryTotalMiB: 24576)],
+            processes: [],
+            processQueryStatus: .available,
+            livePIDs: [100, 999],
+            updatedAt: Date(),
+            latencyMs: 10
+        ), settings)
+
+        let byPID = Dictionary(uniqueKeysWithValues: events.compactMap { e in e.pid.map { ($0, e) } })
+        #expect(byPID[100]?.title == "Your process train.py released GPU")
+        #expect(byPID[101]?.title == "Your process train.py exited")
+    }
+
+    @Test("PID reused by another user notifies old job exit and never tracks the new owner")
+    func pidReusedByOtherUser() {
+        var engine = GPUWatchEngine()
+        let settings = watching(GPUWatchRule(kind: .processExit, confirmSamples: 1))
+        let myJob = GPUProcessInfo(
+            pid: 100, gpuUUID: "GPU-W0", gpuIndex: 0, username: "me",
+            processName: "python", usedMemoryMiB: 1000,
+            elapsedSeconds: nil, command: "python my-job.py", isOwnedByLoginUser: true
+        )
+        let otherJob = GPUProcessInfo(
+            pid: 100, gpuUUID: "GPU-W0", gpuIndex: 0, username: "bob",
+            processName: "python", usedMemoryMiB: 1000,
+            elapsedSeconds: nil, command: "python other-job.py", isOwnedByLoginUser: false
+        )
+        _ = run(&engine, sample(util: 90, usedMiB: 1000, processes: [myJob]), settings)
+
+        // Same PID now belongs to bob: must report my-job exited and NOT track other-job.
+        let reused = run(&engine, sample(util: 90, usedMiB: 1000, processes: [otherJob]), settings)
+        #expect(reused.count == 1)
+        #expect(reused.first?.title == "Your process my-job.py exited")
+
+        // When bob's process later leaves, no alert should fire.
+        #expect(run(&engine, sample(util: 0, usedMiB: 10, processes: []), settings).isEmpty)
+    }
+
+    @Test("PID reused by the same user fires old exit and tracks the new process")
+    func pidReusedBySameUser() {
+        var engine = GPUWatchEngine()
+        let settings = watching(GPUWatchRule(kind: .processExit, confirmSamples: 1))
+        let oldJob = GPUProcessInfo(
+            pid: 100, gpuUUID: "GPU-W0", gpuIndex: 0, username: "me",
+            processName: "python", usedMemoryMiB: 1000,
+            elapsedSeconds: 5000, command: "python first.py", isOwnedByLoginUser: true
+        )
+        let newJob = GPUProcessInfo(
+            pid: 100, gpuUUID: "GPU-W0", gpuIndex: 0, username: "me",
+            processName: "python", usedMemoryMiB: 1000,
+            elapsedSeconds: 10, command: "python second.py", isOwnedByLoginUser: true
+        )
+        _ = run(&engine, sample(util: 90, usedMiB: 1000, processes: [oldJob]), settings)
+        let firstExit = run(&engine, sample(util: 90, usedMiB: 1000, processes: [newJob]), settings)
+        #expect(firstExit.map(\.title) == ["Your process first.py exited"])
+
+        let secondExit = run(&engine, ServerSample(
+            gpus: [GPUInfo(index: 0, uuid: "GPU-W0", name: "RTX", utilizationPercent: 0, memoryUsedMiB: 10, memoryTotalMiB: 24576)],
+            processes: [],
+            processQueryStatus: .available,
+            livePIDs: [999],
+            updatedAt: Date(),
+            latencyMs: 10
+        ), settings)
+        #expect(secondExit.map(\.title) == ["Your process second.py exited"])
+    }
+
+    @Test("Unknown telemetry and unavailable process queries reset consecutive confirmation but keep baseline")
+    func unknownBreaksConfirmation() {
+        var engine = GPUWatchEngine()
+        let idleSettings = watching(GPUWatchRule(kind: .gpuIdle, confirmSamples: 2))
+        let unknownGPU = ServerSample(
+            gpus: [GPUInfo(index: 0, uuid: "GPU-W0", name: "RTX", utilizationPercent: nil, memoryUsedMiB: nil, memoryTotalMiB: 24576)],
+            processes: [],
+            processQueryStatus: .available,
+            updatedAt: Date(),
+            latencyMs: 10
+        )
+
+        // busy -> idle (1) -> unknown (resets streak, keeps armed) -> idle (1, silent) -> idle (2, fires)
+        _ = run(&engine, sample(util: 90, usedMiB: 20000), idleSettings)
+        #expect(run(&engine, sample(util: 0, usedMiB: 10), idleSettings).isEmpty)
+        #expect(run(&engine, unknownGPU, idleSettings).isEmpty)
+        #expect(run(&engine, sample(util: 0, usedMiB: 10), idleSettings).isEmpty)
+        #expect(run(&engine, sample(util: 0, usedMiB: 10), idleSettings).map(\.kind) == [.gpuIdle])
+
+        // Process exit: seen -> absent (1) -> unavailable (resets misses, keeps tracked) -> absent (1, silent) -> absent (2, fires)
+        var procEngine = GPUWatchEngine()
+        let procSettings = watching(GPUWatchRule(kind: .processExit, confirmSamples: 2))
+        _ = run(&procEngine, sample(util: 90, usedMiB: 1000, processes: [mine(100)]), procSettings)
+        #expect(run(&procEngine, sample(util: 0, usedMiB: 10, processes: []), procSettings).isEmpty)
+        #expect(run(&procEngine, sample(util: 0, usedMiB: 10, processes: [], status: .unavailable), procSettings).isEmpty)
+        #expect(run(&procEngine, sample(util: 0, usedMiB: 10, processes: []), procSettings).isEmpty)
+        #expect(run(&procEngine, sample(util: 0, usedMiB: 10, processes: []), procSettings).map(\.kind) == [.processExit])
+    }
+}
+
+@Suite("GPU Watch store integration")
+@MainActor
+struct GPUWatchStoreTests {
+    private final class Box: @unchecked Sendable {
+        private let lock = NSLock()
+        private var _busy = true
+        var busy: Bool {
+            get { lock.lock(); defer { lock.unlock() }; return _busy }
+            set { lock.lock(); _busy = newValue; lock.unlock() }
+        }
+    }
+
+    private func makeStore(defaults: UserDefaults, state: Box, now: Date) throws -> GPUStore {
+        let config = ServerConfig(name: "lab", sshHost: "lab")
+        defaults.set(try JSONEncoder().encode([config]), forKey: "tensorbar.servers.v1")
+        let collector = MockCollector { _ in
+            let busy = state.busy
+            return GPUCollectionResult(
+                gpus: [GPUInfo(index: 0, uuid: "G0", name: "RTX", utilizationPercent: busy ? 90 : 0,
+                               memoryUsedMiB: busy ? 20000 : 10, memoryTotalMiB: 24576)],
+                processQueryStatus: .available,
+                latencyMs: 1
+            )
+        }
+        let store = GPUStore(
+            collector: collector,
+            userDefaults: defaults,
+            sshHostsProvider: { [] },
+            sshPortResolver: { _ in 22 },
+            clock: { now }
+        )
+        store.setWatchSettings(GPUWatchSettings(isEnabled: true, rules: [GPUWatchRule(kind: .gpuIdle, confirmSamples: 1)]))
+        return store
+    }
+
+    @Test("Alerts are recorded, persisted, and delivered")
+    func recordsAndDelivers() async throws {
+        let suiteName = "tensorbar.tests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let state = Box()
+        let store = try makeStore(defaults: defaults, state: state, now: Date())
+        var delivered: [GPUWatchRecord] = []
+        store.onWatchAlerts = { delivered += $0 }
+
+        await store.refreshAll()
+        state.busy = false
+        await store.refreshAll()
+
+        #expect(delivered.count == 1)
+        #expect(store.watchHistory.count == 1)
+        #expect(store.watchHistory.first?.wasSilenced == false)
+        #expect(store.watchHistory.first?.target == GPUWatchTarget(serverID: store.servers[0].id, gpuIndexes: [0]))
+        #expect(store.unreadWatchCount == 1)
+        store.markWatchHistorySeen()
+        #expect(store.unreadWatchCount == 0)
+
+        let reloaded = GPUStore(collector: MockCollector { _ in throw MockError.unreachable },
+                                userDefaults: defaults, sshHostsProvider: { [] })
+        #expect(reloaded.watchHistory.map(\.id) == store.watchHistory.map(\.id))
+        store.clearWatchHistory()
+        #expect(store.watchHistory.isEmpty)
+    }
+
+    @Test("Quiet hours record alerts without delivering banners")
+    func quietHoursSilence() async throws {
+        let suiteName = "tensorbar.tests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let state = Box()
+        let now = Calendar.current.date(bySettingHour: 3, minute: 0, second: 0, of: Date())!
+        let store = try makeStore(defaults: defaults, state: state, now: now)
+        var settings = store.watchSettings
+        settings.quietHours = GPUWatchQuietHours(isEnabled: true, startMinute: 0, endMinute: 8 * 60)
+        store.setWatchSettings(settings)
+        var delivered: [GPUWatchRecord] = []
+        store.onWatchAlerts = { delivered += $0 }
+
+        await store.refreshAll()
+        state.busy = false
+        await store.refreshAll()
+
+        #expect(delivered.isEmpty)
+        #expect(store.watchHistory.count == 1)
+        #expect(store.watchHistory.first?.wasSilenced == true)
+    }
+
+    @Test("Removing a host drops rules scoped to it")
+    func removeHostDropsRules() async throws {
+        let suiteName = "tensorbar.tests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let store = try makeStore(defaults: defaults, state: Box(), now: Date())
+        let id = store.servers[0].id
+        store.addWatchRule(GPUWatchRule(kind: .vramFree, serverID: id))
+        #expect(store.watchSettings.rules.count == 2)
+        store.removeServer(id: id)
+        #expect(store.watchSettings.rules.count == 1)
+        #expect(store.watchSettings.rules[0].serverID == nil)
+    }
+
+    @Test("Host average history merges GPUs sampled together")
+    func hostAverage() async throws {
+        let suiteName = "tensorbar.tests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let config = ServerConfig(name: "lab", sshHost: "lab")
+        defaults.set(try JSONEncoder().encode([config]), forKey: "tensorbar.servers.v1")
+        let store = GPUStore(
+            collector: MockCollector { _ in
+                GPUCollectionResult(
+                    gpus: [
+                        GPUInfo(index: 0, uuid: "G0", name: "RTX", utilizationPercent: 100, memoryUsedMiB: 10, memoryTotalMiB: 100),
+                        GPUInfo(index: 1, uuid: "G1", name: "RTX", utilizationPercent: 50, memoryUsedMiB: 10, memoryTotalMiB: 100)
+                    ],
+                    latencyMs: 1
+                )
+            },
+            userDefaults: defaults,
+            sshHostsProvider: { [] }
+        )
+        await store.refreshAll()
+        let average = store.hostAverageHistory(for: config.id, range: .fiveMinutes)
+        #expect(average.map(\.utilizationPercent) == [75])
+    }
+}
+
+@Suite("GPU grid layout")
+struct GPUGridLayoutTests {
+    private func columns(_ count: Int, width: Double) -> Int {
+        GPUGridLayout.columnCount(itemCount: count, availableWidth: width, minItemWidth: 225, spacing: 12)
+    }
+
+    @Test("Prefers balanced rows on wide windows")
+    func balanced() {
+        #expect(columns(8, width: 1300) == 4)   // fits 5, but 4 + 4 beats 5 + 3
+        #expect(columns(8, width: 3000) == 4)
+        #expect(columns(6, width: 1300) == 3)
+        #expect(columns(4, width: 1300) == 4)
+        #expect(columns(10, width: 1300) == 5)
+        #expect(columns(1, width: 1300) == 1)
+    }
+
+    @Test("Falls back to fewer columns when narrow")
+    func narrow() {
+        #expect(columns(8, width: 720) == 3)
+        #expect(columns(4, width: 720) == 2)
+        #expect(columns(8, width: 200) == 1)
+    }
+}

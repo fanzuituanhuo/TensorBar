@@ -18,15 +18,19 @@ public struct NvidiaSMISnapshot: Sendable, Equatable {
     public let gpus: [GPUInfo]
     public let processes: [GPUProcessInfo]
     public let processQueryStatus: GPUProcessQueryStatus
+    /// PIDs reported as alive by `ps` on the host; `nil` when `ps` output was absent or failed.
+    public let livePIDs: Set<Int>?
 
     public init(
         gpus: [GPUInfo],
         processes: [GPUProcessInfo] = [],
-        processQueryStatus: GPUProcessQueryStatus = .available
+        processQueryStatus: GPUProcessQueryStatus = .available,
+        livePIDs: Set<Int>? = nil
     ) {
         self.gpus = gpus
         self.processes = processes
         self.processQueryStatus = processQueryStatus
+        self.livePIDs = livePIDs
     }
 }
 
@@ -111,10 +115,12 @@ public enum NvidiaSMIParser {
         let processQueryStatus = parseAppsStatus(sections.appsStatus)
         let psInfo = parseUsersSection(sections.users)
         let processes = parseAppsSection(sections.apps, gpus: gpus, psInfo: psInfo)
+        let livePIDs = psInfo.byPID.isEmpty ? nil : Set(psInfo.byPID.keys)
         return NvidiaSMISnapshot(
             gpus: gpus,
             processes: processes,
-            processQueryStatus: processQueryStatus
+            processQueryStatus: processQueryStatus,
+            livePIDs: livePIDs
         )
     }
 

@@ -130,7 +130,38 @@ extension GPUStore {
         let items = servers.map { ($0, DemoGPUCollector.result(for: $0)) }
         store.applyDemoSnapshots(items)
         store.seedDemoHistory()
+        store.seedDemoWatchHistory()
         return store
+    }
+
+    func seedDemoWatchHistory(now: Date = Date()) {
+        guard snapshots.count >= 2 else { return }
+        let lab = snapshots[0].config
+        let a100 = snapshots[1].config
+        // Oldest first; `recordWatchAlerts` keeps the newest on top.
+        recordWatchAlerts([
+            GPUWatchRecord(
+                date: now.addingTimeInterval(-6 * 3600), kind: .processExit,
+                serverID: a100.id, serverName: a100.displayName, gpuIndexes: [2], pid: 940112,
+                title: "Your process train_llm.py exited",
+                body: "\(a100.displayName) · PID 940112 · GPU 2 · ran 9h 12m",
+                wasSilenced: true
+            ),
+            GPUWatchRecord(
+                date: now.addingTimeInterval(-42 * 60), kind: .vramFree,
+                serverID: a100.id, serverName: a100.displayName, gpuIndexes: [3],
+                title: "≥ 60 GB VRAM free",
+                body: "\(a100.displayName) · GPU 3: 80.0 GB",
+                wasSilenced: false
+            ),
+            GPUWatchRecord(
+                date: now.addingTimeInterval(-8 * 60), kind: .gpuIdle,
+                serverID: lab.id, serverName: lab.displayName, gpuIndexes: [5, 7],
+                title: "GPUs 5, 7 are idle",
+                body: lab.displayName,
+                wasSilenced: false
+            )
+        ])
     }
 
     func seedDemoHistory(now: Date = Date()) {
