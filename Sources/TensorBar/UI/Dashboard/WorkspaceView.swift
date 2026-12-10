@@ -85,6 +85,10 @@ struct WorkspaceView: View {
         .toast($toast)
         .sheet(isPresented: $isPresentingAddHost) {
             AddHostSheet(store: store) { added in
+                // Clear the sidebar filter before selecting. Otherwise a name that
+                // does not match the current query stays hidden while the detail
+                // column already shows the new host.
+                searchText = ""
                 selection = .server(added.id)
                 selectedGPUIndex = 0
                 toast = ToastMessage("Added \(added.displayName)")
@@ -208,7 +212,9 @@ struct WorkspaceView: View {
                         )
                     }
                 case .settings:
-                    SettingsView(store: store, compact: false)
+                    SettingsView(store: store, compact: false) { added in
+                        toast = ToastMessage("Added \(added.displayName)")
+                    }
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)

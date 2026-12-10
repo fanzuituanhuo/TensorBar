@@ -4,11 +4,10 @@ import TensorBarCore
 struct SettingsView: View {
     let store: GPUStore
     var compact: Bool = false
+    var onHostAdded: ((ServerConfig) -> Void)? = nil
 
     @Environment(\.openWindow) private var openWindow
-    @State private var sshHostInput = ""
-    @State private var nameInput = ""
-    @State private var portInput = ""
+    @State private var isPresentingAddHost = false
 
     var body: some View {
         ScrollView {
@@ -27,65 +26,31 @@ struct SettingsView: View {
                 // SSH Hosts Management
                 settingsCard(title: "SSH HOSTS") {
                     VStack(alignment: .leading, spacing: TBSpacing.md) {
-                        if !unconfiguredSSHHosts.isEmpty {
-                            VStack(alignment: .leading, spacing: 6) {
-                                Text("Quick import from ~/.ssh/config")
+                        HStack(alignment: .center, spacing: TBSpacing.md) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Configured Hosts")
+                                    .font(TBTypography.cardTitle)
+                                    .foregroundStyle(TBColors.textPrimary)
+                                Text("Import from ~/.ssh/config or enter an SSH target manually")
                                     .font(TBTypography.caption)
                                     .foregroundStyle(TBColors.textSecondary)
-
-                                ScrollView(.horizontal, showsIndicators: false) {
-                                    HStack(spacing: 6) {
-                                        ForEach(unconfiguredSSHHosts, id: \.self) { host in
-                                            Button {
-                                                store.addServer(name: host, sshHost: host)
-                                            } label: {
-                                                HStack(spacing: 4) {
-                                                    Image(systemName: "plus")
-                                                        .font(.system(size: 10, weight: .semibold))
-                                                    Text(host)
-                                                        .font(TBTypography.caption)
-                                                }
-                                                .foregroundStyle(TBColors.accent)
-                                                .padding(.horizontal, 9)
-                                                .padding(.vertical, 5)
-                                                .background(TBColors.accent.opacity(0.12), in: Capsule())
-                                            }
-                                            .buttonStyle(.plain)
-                                        }
-                                    }
-                                }
                             }
-                        }
 
-                        HStack(spacing: TBSpacing.sm) {
-                            TextField("SSH Host (e.g. gpu-box or user@host)", text: $sshHostInput)
-                                .textFieldStyle(.roundedBorder)
-                                .font(TBTypography.body)
+                            Spacer()
 
-                            TextField("Display name", text: $nameInput)
-                                .textFieldStyle(.roundedBorder)
-                                .font(TBTypography.body)
-                                .frame(width: 130)
-
-                            TextField("Port", text: $portInput)
-                                .textFieldStyle(.roundedBorder)
-                                .font(TBTypography.body)
-                                .frame(width: 64)
-
-                            Button("Add") {
-                                addManualServer()
+                            Button {
+                                isPresentingAddHost = true
+                            } label: {
+                                Label("Add Host", systemImage: "plus")
                             }
                             .buttonStyle(.borderedProminent)
-                            .disabled(draftDestination == nil)
                         }
 
-                        if let draftValidationMessage {
-                            Text(draftValidationMessage)
+                        if store.servers.isEmpty {
+                            Text("No SSH hosts configured yet.")
                                 .font(TBTypography.caption)
-                                .foregroundStyle(TBColors.critical)
-                        }
-
-                        if !store.servers.isEmpty {
+                                .foregroundStyle(TBColors.textTertiary)
+                        } else {
                             Divider().overlay(TBColors.subtleBorder)
 
                             VStack(spacing: TBSpacing.sm) {
@@ -241,8 +206,10 @@ struct SettingsView: View {
             .padding(compact ? TBSpacing.lg : TBSpacing.xl)
         }
         .background(TBColors.background)
-        .onAppear {
-            store.reloadSSHHosts()
+        .sheet(isPresented: $isPresentingAddHost) {
+            AddHostSheet(store: store) { added in
+                onHostAdded?(added)
+            }
         }
         .preferredColorScheme(store.theme.preferredColorScheme)
     }
@@ -262,26 +229,5 @@ struct SettingsView: View {
                         .stroke(TBColors.border, lineWidth: 1)
                 )
         }
-    }
-
-    private var unconfiguredSSHHosts: [String] {
-        let configured = Set(store.servers.map(\.sshHost))
-        return store.availableSSHHosts.filter { !configured.contains($0) }
-    }
-
-    private var draftDestination: SSHDestination? {
-        SSHHostFormValidation.validate(host: sshHostInput, portText: portInput).destination
-    }
-
-    private var draftValidationMessage: String? {
-        SSHHostFormValidation.validate(host: sshHostInput, portText: portInput).errorMessage
-    }
-
-    private func addManualServer() {
-        guard let destination = draftDestination else { return }
-        guard store.addServer(name: nameInput, sshHost: destination.host, port: destination.port) else { return }
-        sshHostInput = ""
-        nameInput = ""
-        portInput = ""
     }
 }

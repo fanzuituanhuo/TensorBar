@@ -27,6 +27,10 @@ public final class GPUStore {
 
     private let collector: any GPUCollector
     private let userDefaults: UserDefaults
+    private let sshPortResolver: @Sendable (String) async throws -> Int
+    /// Effective ports learned while adding a server. Kept for cheap duplicate
+    /// hints; failures are never cached, so a retry probes again.
+    private var resolvedDefaultPorts: [String: Int] = [:]
     private var pollingTask: Task<Void, Never>?
     private var latestRequestGeneration: [UUID: UInt64] = [:]
     private var inFlightTasks: [UUID: Task<Void, Never>] = [:]
@@ -34,10 +38,14 @@ public final class GPUStore {
     public init(
         collector: any GPUCollector = SSHGPUCollector(),
         userDefaults: UserDefaults = .standard,
-        sshHostsProvider: () -> [String] = { SSHConfigParser.loadLocalSSHHosts() }
+        sshHostsProvider: () -> [String] = { SSHConfigParser.loadLocalSSHHosts() },
+        sshPortResolver: @escaping @Sendable (String) async throws -> Int = { host in
+            try await SSHConfigParser.resolveEffectivePortAsync(for: host)
+        }
     ) {
         self.collector = collector
         self.userDefaults = userDefaults
+        self.sshPortResolver = sshPortResolver
         self.availableSSHHosts = sshHostsProvider()
 
         loadPreferences()
@@ -91,7 +99,7 @@ public final class GPUStore {
     }
 
     public var lastUpdatedAt: Date? {
-        enabledSnapshots.compactMap { $0.state.lastUpdated }.max()
+        enabledSnapshots.compactMap(\.lastUpdated).max()
     }
 
     /// Concise text displayed directly in the macOS menu bar.
@@ -232,28 +240,143 @@ public final class GPUStore {
 
     // MARK: - Server Management
 
-    @discardableResult
-    public func addServer(name: String, sshHost: String, port: Int? = nil) -> Bool {
+    /// Cheap, cache-only duplicate hint for list filtering. A host whose
+    /// effective port has not been resolved yet counts as distinct; `addServer`
+    /// does the authoritative check after resolving the port off the main thread.
+    public func containsServer(matching destination: SSHDestination) -> Bool {
+        let targetHost = SSHDestination.canonicalHost(destination.host)
+        let targetEndpoint = cachedEndpoint(for: destination)
+        return servers.contains { server in
+            guard case .success(let existing) = SSHDestination.parse(host: server.sshHost, port: server.port),
+                  SSHDestination.canonicalHost(existing.host) == targetHost
+            else {
+                return false
+            }
+            // Two port-less entries are the same alias regardless of its configured port.
+            if destination.port == nil, existing.port == nil {
+                return true
+            }
+            guard let targetEndpoint, let existingEndpoint = cachedEndpoint(for: existing) else {
+                return false
+            }
+            return targetEndpoint.port == existingEndpoint.port
+        }
+    }
+
+    private func cachedEffectivePort(for destination: SSHDestination) -> Int? {
+        if let explicitPort = destination.port {
+            return explicitPort
+        }
+        return resolvedDefaultPorts[SSHDestination.canonicalHost(destination.host)]
+    }
+
+    private func cachedEndpoint(for destination: SSHDestination) -> SSHDestination.Endpoint? {
+        guard let port = cachedEffectivePort(for: destination) else {
+            return nil
+        }
+        return destination.endpoint(defaultPort: port)
+    }
+
+    public func containsServer(sshHost: String, port: Int? = nil) -> Bool {
         guard case .success(let destination) = SSHDestination.parse(host: sshHost, port: port) else {
             return false
         }
+        return containsServer(matching: destination)
+    }
 
-        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        let config = ServerConfig(
-            name: trimmedName.isEmpty ? destination.host : trimmedName,
-            sshHost: destination.host,
-            port: destination.port,
-            isEnabled: true
-        )
-
-        servers.append(config)
-        saveServers()
-        syncSnapshotsWithServers()
-
-        Task {
-            await refresh(serverID: config.id)
+    /// Resolves the effective port (when omitted) before checking for duplicates
+    /// and saving. Resolution runs off the main actor under a deadline, so the
+    /// UI stays responsive and the surrounding task can cancel it.
+    ///
+    /// Deduplication and insertion run together on the main actor with no awaits
+    /// in between, so concurrent add requests for the same target cannot race.
+    @discardableResult
+    public func addServer(name: String, sshHost: String, port: Int? = nil) async throws -> AddServerOutcome {
+        guard case .success(let destination) = SSHDestination.parse(host: sshHost, port: port) else {
+            return .invalid
         }
-        return true
+        guard let effectivePort = try await resolveEffectivePort(for: destination) else {
+            return .unresolvedPort
+        }
+
+        let targetHost = SSHDestination.canonicalHost(destination.host)
+        while true {
+            try Task.checkCancellation()
+
+            var unresolvedExisting: SSHDestination?
+            var isDuplicate = false
+
+            for server in servers {
+                guard case .success(let existing) = SSHDestination.parse(host: server.sshHost, port: server.port),
+                      SSHDestination.canonicalHost(existing.host) == targetHost
+                else {
+                    continue
+                }
+                if let existingPort = cachedEffectivePort(for: existing) {
+                    if existingPort == effectivePort {
+                        isDuplicate = true
+                        break
+                    }
+                } else {
+                    unresolvedExisting = existing
+                    break
+                }
+            }
+
+            if isDuplicate {
+                return .duplicate
+            }
+
+            if let unresolvedExisting {
+                guard (try await resolveEffectivePort(for: unresolvedExisting)) != nil else {
+                    return .unresolvedPort
+                }
+                continue
+            }
+
+            // Re-check cancellation right before mutating state so a task cancelled
+            // while resolution was finishing never writes a server.
+            try Task.checkCancellation()
+
+            let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            let config = ServerConfig(
+                name: trimmedName.isEmpty ? destination.host : trimmedName,
+                sshHost: destination.host,
+                port: destination.port,
+                isEnabled: true
+            )
+
+            servers.append(config)
+            saveServers()
+            syncSnapshotsWithServers()
+
+            Task {
+                await refresh(serverID: config.id)
+            }
+            return .added(config)
+        }
+    }
+
+    /// Returns the effective port, or `nil` when resolution failed. Only
+    /// `CancellationError` propagates, so callers can keep the form untouched.
+    private func resolveEffectivePort(for destination: SSHDestination) async throws -> Int? {
+        if let explicitPort = destination.port {
+            return explicitPort
+        }
+        let cacheKey = SSHDestination.canonicalHost(destination.host)
+        if let cachedPort = resolvedDefaultPorts[cacheKey] {
+            return cachedPort
+        }
+        do {
+            let resolved = try await sshPortResolver(destination.host)
+            let effectivePort = (1...65_535).contains(resolved) ? resolved : 22
+            resolvedDefaultPorts[cacheKey] = effectivePort
+            return effectivePort
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            return nil
+        }
     }
 
     public func removeServer(id: UUID) {
@@ -294,6 +417,7 @@ public final class GPUStore {
     }
 
     public func reloadSSHHosts() {
+        resolvedDefaultPorts.removeAll()
         availableSSHHosts = SSHConfigParser.loadLocalSSHHosts()
     }
 
@@ -301,52 +425,39 @@ public final class GPUStore {
 
     private func markLoading(serverID: UUID) {
         guard let idx = snapshots.firstIndex(where: { $0.id == serverID }) else { return }
-        let existingGPUs = snapshots[idx].state.gpus
-        let existingProcesses = snapshots[idx].state.processes
-        let existingProcessQueryStatus = snapshots[idx].state.processQueryStatus
-        let existingLastUpdated = snapshots[idx].state.lastUpdated
-        let wasStale = snapshots[idx].state.isStale
-        snapshots[idx].state = .loading(
-            previousGPUs: existingGPUs.isEmpty ? nil : existingGPUs,
-            previousProcesses: existingProcesses,
-            previousProcessQueryStatus: existingProcessQueryStatus,
-            lastUpdatedAt: existingLastUpdated,
-            wasStale: wasStale
-        )
+        snapshots[idx].state = .loading(wasStale: snapshots[idx].state.isStale)
     }
 
     private func apply(result: Result<GPUCollectionResult, Error>, for serverID: UUID) {
         guard let idx = snapshots.firstIndex(where: { $0.id == serverID }) else { return }
         switch result {
         case .success(let collection):
-            snapshots[idx].state = .connected(
+            snapshots[idx].lastSample = ServerSample(
                 gpus: collection.gpus,
                 processes: collection.processes,
                 processQueryStatus: collection.processQueryStatus,
                 updatedAt: collection.collectedAt,
                 latencyMs: collection.latencyMs
             )
+            snapshots[idx].state = .connected
             recordHistory(collection, for: serverID)
         case .failure(let error):
-            let previous = snapshots[idx].state.gpus
-            let previousProcesses = snapshots[idx].state.processes
-            let previousProcessQueryStatus = snapshots[idx].state.processQueryStatus
-            let previousLastUpdated = snapshots[idx].state.lastUpdated
             snapshots[idx].state = .error(
                 message: error.localizedDescription,
-                lastKnownGPUs: previous.isEmpty ? nil : previous,
-                lastKnownProcesses: previousProcesses,
-                lastKnownProcessQueryStatus: previousProcessQueryStatus,
-                lastUpdatedAt: previousLastUpdated,
                 failedAt: Date()
             )
         }
     }
 
     private func syncSnapshotsWithServers() {
-        let existingByID = Dictionary(uniqueKeysWithValues: snapshots.map { ($0.id, $0.state) })
+        let existingByID = Dictionary(uniqueKeysWithValues: snapshots.map { ($0.id, ($0.state, $0.lastSample)) })
         snapshots = servers.map { server in
-            ServerSnapshot(config: server, state: existingByID[server.id] ?? .idle)
+            let existing = existingByID[server.id]
+            return ServerSnapshot(
+                config: server,
+                state: existing?.0 ?? .idle,
+                lastSample: existing?.1
+            )
         }
     }
 

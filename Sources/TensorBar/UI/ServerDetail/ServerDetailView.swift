@@ -175,7 +175,7 @@ struct ServerDetailView: View {
 
                 HStack(spacing: 6) {
                     Text("Remote server · \(snapshot.config.sshHost)")
-                    if let latency = snapshot.state.latencyMs {
+                    if let latency = snapshot.latencyMs {
                         Text("· \(latency) ms")
                             .monospacedDigit()
                     }
@@ -205,7 +205,7 @@ struct ServerDetailView: View {
                 Text(message)
                     .font(TBTypography.caption)
                     .foregroundStyle(TBColors.critical)
-                if let lastUpdated = snapshot.state.lastUpdated {
+                if let lastUpdated = snapshot.lastUpdated {
                     Text("Showing cached readings from \(QuickSSHLauncher.relativeTimeString(from: lastUpdated)); availability is unknown.")
                         .font(TBTypography.micro)
                         .foregroundStyle(TBColors.textSecondary)
@@ -236,7 +236,7 @@ struct ServerDetailView: View {
     }
 
     private var staleLastSyncLabel: String {
-        if let lastUpdated = snapshot.state.lastUpdated {
+        if let lastUpdated = snapshot.lastUpdated {
             return "Cached \(QuickSSHLauncher.relativeTimeString(from: lastUpdated))"
         }
         return "Status unknown"

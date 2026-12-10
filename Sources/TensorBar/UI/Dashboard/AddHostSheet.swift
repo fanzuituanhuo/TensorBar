@@ -2,6 +2,12 @@ import SwiftUI
 import TensorBarCore
 
 enum SSHHostFormValidation {
+    static let duplicateDestinationMessage = "This SSH host and port is already configured."
+    static let portResolutionMessage = "Couldn't resolve this host's SSH port. Check ~/.ssh/config and try again."
+    private static let invalidHostMessage = "Enter a hostname, IPv4 address, user@host, or [IPv6]."
+
+    /// Format-only validation. Nothing here runs `ssh -G`: the effective port is
+    /// resolved after the user asks to add, on a background task with a deadline.
     static func validate(host: String, portText: String) -> (destination: SSHDestination?, errorMessage: String?) {
         switch SSHDestination.parsePortText(portText) {
         case .failure:
@@ -13,10 +19,23 @@ enum SSHHostFormValidation {
             case .failure(.emptyHost):
                 return (nil, nil)
             case .failure(.invalidHost):
-                return (nil, "Enter a hostname, IPv4 address, user@host, or [IPv6].")
+                return (nil, invalidHostMessage)
             case .failure(.invalidPort):
                 return (nil, "Port must be an integer from 1 to 65535.")
             }
+        }
+    }
+
+    static func message(for outcome: AddServerOutcome) -> String? {
+        switch outcome {
+        case .added:
+            return nil
+        case .duplicate:
+            return duplicateDestinationMessage
+        case .invalid:
+            return invalidHostMessage
+        case .unresolvedPort:
+            return portResolutionMessage
         }
     }
 }
@@ -31,6 +50,10 @@ struct AddHostSheet: View {
     @State private var sshHostInput = ""
     @State private var nameInput = ""
     @State private var portInput = ""
+    @State private var addTask: Task<Void, Never>?
+    @State private var addErrorMessage: String?
+
+    private var isChecking: Bool { addTask != nil }
 
     var body: some View {
         VStack(alignment: .leading, spacing: TBSpacing.lg) {
@@ -69,6 +92,7 @@ struct AddHostSheet: View {
                                     .background(TBColors.accent.opacity(0.12), in: Capsule())
                                 }
                                 .buttonStyle(.plain)
+                                .disabled(isChecking)
                             }
                         }
                     }
@@ -111,10 +135,19 @@ struct AddHostSheet: View {
                     }
                 }
 
-                if let errorMessage = validation.errorMessage {
+                if let errorMessage = addErrorMessage ?? validation.errorMessage {
                     Text(errorMessage)
                         .font(TBTypography.caption)
                         .foregroundStyle(TBColors.critical)
+                }
+
+                if isChecking {
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.small)
+                        Text("Resolving SSH port…")
+                            .font(TBTypography.caption)
+                            .foregroundStyle(TBColors.textSecondary)
+                    }
                 }
             }
 
@@ -125,16 +158,25 @@ struct AddHostSheet: View {
                 Spacer()
 
                 Button("Cancel") {
-                    dismiss()
+                    // While resolving, cancel the check but keep the form so the
+                    // input survives; otherwise close the sheet.
+                    if let addTask {
+                        // The task clears `addTask` when it observes cancellation.
+                        addTask.cancel()
+                    } else {
+                        dismiss()
+                    }
                 }
                 .keyboardShortcut(.cancelAction)
 
-                Button("Add Host") {
+                Button {
                     submitManualHost()
+                } label: {
+                    Text(isChecking ? "Checking…" : "Add Host")
                 }
                 .buttonStyle(.borderedProminent)
                 .keyboardShortcut(.defaultAction)
-                .disabled(validation.destination == nil)
+                .disabled(validation.destination == nil || isChecking)
             }
         }
         .padding(TBSpacing.xl)
@@ -144,12 +186,17 @@ struct AddHostSheet: View {
             store.reloadSSHHosts()
             isHostFieldFocused = true
         }
+        .onDisappear {
+            addTask?.cancel()
+        }
+        .onChange(of: sshHostInput) { _, _ in addErrorMessage = nil }
+        .onChange(of: nameInput) { _, _ in addErrorMessage = nil }
+        .onChange(of: portInput) { _, _ in addErrorMessage = nil }
         .preferredColorScheme(store.theme.preferredColorScheme)
     }
 
     private var unconfiguredSSHHosts: [String] {
-        let configured = Set(store.servers.map(\.sshHost))
-        return store.availableSSHHosts.filter { !configured.contains($0) }
+        store.availableSSHHosts.filter { !store.containsServer(sshHost: $0) }
     }
 
     private var validation: (destination: SSHDestination?, errorMessage: String?) {
@@ -157,19 +204,35 @@ struct AddHostSheet: View {
     }
 
     private func quickAdd(host: String) {
-        guard store.addServer(name: host, sshHost: host),
-              let added = store.servers.last
-        else { return }
-        dismiss()
-        onAdded(added)
+        add(name: host, sshHost: host, port: nil)
     }
 
     private func submitManualHost() {
         guard let destination = validation.destination else { return }
-        guard store.addServer(name: nameInput, sshHost: destination.host, port: destination.port),
-              let added = store.servers.last
-        else { return }
-        dismiss()
-        onAdded(added)
+        add(name: nameInput, sshHost: destination.host, port: destination.port)
+    }
+
+    /// Resolves the effective port, dedupes, and saves on a background task so a
+    /// slow `ssh -G` never blocks the sheet. The task is cancellable while it runs.
+    private func add(name: String, sshHost: String, port: Int?) {
+        guard !isChecking else { return }
+        addErrorMessage = nil
+        addTask = Task {
+            defer { addTask = nil }
+            do {
+                let outcome = try await store.addServer(name: name, sshHost: sshHost, port: port)
+                switch outcome {
+                case .added(let added):
+                    dismiss()
+                    onAdded(added)
+                default:
+                    addErrorMessage = SSHHostFormValidation.message(for: outcome)
+                }
+            } catch is CancellationError {
+                // Cancelled by the user: keep the form and its input as-is.
+            } catch {
+                addErrorMessage = SSHHostFormValidation.portResolutionMessage
+            }
+        }
     }
 }

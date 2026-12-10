@@ -208,71 +208,49 @@ public struct ServerConfig: Identifiable, Sendable, Equatable, Codable {
     }
 }
 
-public enum ServerState: Sendable, Equatable {
-    case idle
-    case loading(
-        previousGPUs: [GPUInfo]?,
-        previousProcesses: [GPUProcessInfo] = [],
-        previousProcessQueryStatus: GPUProcessQueryStatus = .available,
-        lastUpdatedAt: Date?,
-        wasStale: Bool
-    )
-    case connected(
+/// Result of adding a server. The effective SSH port is resolved before saving,
+/// so a slow `ssh -G` never blocks the caller and duplicates are matched against
+/// the port OpenSSH will actually use.
+public enum AddServerOutcome: Sendable, Equatable {
+    case added(ServerConfig)
+    case duplicate
+    case invalid
+    /// `ssh -G` timed out or failed; the caller should keep the form and retry.
+    case unresolvedPort
+
+    public var isAdded: Bool {
+        if case .added = self { return true }
+        return false
+    }
+}
+
+public struct ServerSample: Sendable, Equatable {
+    public let gpus: [GPUInfo]
+    public let processes: [GPUProcessInfo]
+    public let processQueryStatus: GPUProcessQueryStatus
+    public let updatedAt: Date
+    public let latencyMs: Int
+
+    public init(
         gpus: [GPUInfo],
         processes: [GPUProcessInfo] = [],
         processQueryStatus: GPUProcessQueryStatus = .available,
         updatedAt: Date,
         latencyMs: Int
-    )
-    case error(
-        message: String,
-        lastKnownGPUs: [GPUInfo]?,
-        lastKnownProcesses: [GPUProcessInfo] = [],
-        lastKnownProcessQueryStatus: GPUProcessQueryStatus = .available,
-        lastUpdatedAt: Date?,
-        failedAt: Date
-    )
-
-    public var gpus: [GPUInfo] {
-        switch self {
-        case .idle:
-            return []
-        case .loading(let previous, _, _, _, _):
-            return previous ?? []
-        case .connected(let gpus, _, _, _, _):
-            return gpus
-        case .error(_, let lastKnown, _, _, _, _):
-            return lastKnown ?? []
-        }
+    ) {
+        self.gpus = gpus
+        self.processes = processes
+        self.processQueryStatus = processQueryStatus
+        self.updatedAt = updatedAt
+        self.latencyMs = latencyMs
     }
+}
 
-    public var processes: [GPUProcessInfo] {
-        switch self {
-        case .idle:
-            return []
-        case .loading(_, let previousProcesses, _, _, _):
-            return previousProcesses
-        case .connected(_, let processes, _, _, _):
-            return processes
-        case .error(_, _, let lastKnownProcesses, _, _, _):
-            return lastKnownProcesses
-        }
-    }
-
-    /// Whether the retained process list came from a successful query. An empty
-    /// list must not be read as "no processes" unless this is `.available`.
-    public var processQueryStatus: GPUProcessQueryStatus {
-        switch self {
-        case .idle:
-            return .available
-        case .loading(_, _, let status, _, _):
-            return status
-        case .connected(_, _, let status, _, _):
-            return status
-        case .error(_, _, _, let status, _, _):
-            return status
-        }
-    }
+public enum ServerState: Sendable, Equatable {
+    case idle
+    case loading(wasStale: Bool = false)
+    case connected
+    case error(message: String, failedAt: Date)
 
     public var isConnected: Bool {
         if case .connected = self { return true }
@@ -288,7 +266,7 @@ public enum ServerState: Sendable, Equatable {
         switch self {
         case .error:
             return true
-        case .loading(_, _, _, _, let wasStale):
+        case .loading(let wasStale):
             return wasStale
         case .idle, .connected:
             return false
@@ -296,25 +274,7 @@ public enum ServerState: Sendable, Equatable {
     }
 
     public var errorMessage: String? {
-        if case .error(let message, _, _, _, _, _) = self { return message }
-        return nil
-    }
-
-    public var lastUpdated: Date? {
-        switch self {
-        case .idle:
-            return nil
-        case .loading(_, _, _, let lastUpdatedAt, _):
-            return lastUpdatedAt
-        case .connected(_, _, _, let updatedAt, _):
-            return updatedAt
-        case .error(_, _, _, _, let lastUpdatedAt, _):
-            return lastUpdatedAt
-        }
-    }
-
-    public var latencyMs: Int? {
-        if case .connected(_, _, _, _, let latencyMs) = self { return latencyMs }
+        if case .error(let message, _) = self { return message }
         return nil
     }
 }
@@ -322,25 +282,41 @@ public enum ServerState: Sendable, Equatable {
 public struct ServerSnapshot: Identifiable, Sendable, Equatable {
     public let config: ServerConfig
     public var state: ServerState
+    public var lastSample: ServerSample?
 
     public var id: UUID { config.id }
 
-    public init(config: ServerConfig, state: ServerState = .idle) {
+    public init(
+        config: ServerConfig,
+        state: ServerState = .idle,
+        lastSample: ServerSample? = nil
+    ) {
         self.config = config
         self.state = state
+        self.lastSample = lastSample
     }
 
     /// Raw GPU list (may contain cached readings when `isStale` is true).
-    public var gpus: [GPUInfo] { state.gpus }
+    public var gpus: [GPUInfo] { lastSample?.gpus ?? [] }
 
     /// Compute processes reported by nvidia-smi (may contain cached readings when `isStale` is true).
-    public var processes: [GPUProcessInfo] { state.processes }
+    public var processes: [GPUProcessInfo] { lastSample?.processes ?? [] }
 
     /// `.unavailable` means the last compute-process query failed or never ran,
     /// so an empty `processes` list is unknown rather than "no processes".
-    public var processQueryStatus: GPUProcessQueryStatus { state.processQueryStatus }
+    public var processQueryStatus: GPUProcessQueryStatus {
+        lastSample?.processQueryStatus ?? .available
+    }
 
-    /// True when the latest collection failed and any retained GPUs are stale cache.
+    /// Timestamp of the last successful collection, preserved across retries and errors.
+    public var lastUpdated: Date? { lastSample?.updatedAt }
+
+    /// Latency of the most recent live collection (`nil` when not currently connected).
+    public var latencyMs: Int? {
+        state.isConnected ? lastSample?.latencyMs : nil
+    }
+
+    /// True when the latest collection failed (or is retrying after failure) and any retained sample is stale cache.
     public var isStale: Bool { state.isStale }
 
     public var availableGPUs: [GPUInfo] {

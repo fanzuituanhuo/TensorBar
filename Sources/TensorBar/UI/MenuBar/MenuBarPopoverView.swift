@@ -120,7 +120,7 @@ struct MenuBarPopoverView: View {
                             .font(TBTypography.caption)
                             .foregroundStyle(TBColors.critical)
                             .lineLimit(2)
-                        if let lastUpdated = snapshot.state.lastUpdated {
+                        if let lastUpdated = snapshot.lastUpdated {
                             Text("Cached \(QuickSSHLauncher.relativeTimeString(from: lastUpdated)) · status unknown")
                                 .font(TBTypography.micro)
                                 .foregroundStyle(TBColors.textSecondary)

@@ -160,7 +160,7 @@ struct OverviewView: View {
                         GPUCard(
                             gpu: gpu,
                             isSelected: false,
-                            isStale: snapshot.state.errorMessage != nil
+                            isStale: snapshot.isStale
                         ) {
                             onSelectServer(snapshot.id, gpu.index)
                         }
@@ -205,7 +205,7 @@ struct OverviewView: View {
     }
 
     private func staleSubtitle(for snapshot: ServerSnapshot) -> String {
-        if let lastUpdated = snapshot.state.lastUpdated {
+        if let lastUpdated = snapshot.lastUpdated {
             return "· status unknown (cached \(QuickSSHLauncher.relativeTimeString(from: lastUpdated)))"
         }
         return "· status unknown"

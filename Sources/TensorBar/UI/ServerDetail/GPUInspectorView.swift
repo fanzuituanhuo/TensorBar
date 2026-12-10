@@ -147,13 +147,13 @@ struct GPUInspectorView: View {
             VStack(spacing: 0) {
                 inspectorRow("SSH Host", value: snapshot.config.sshHost)
                 Divider().overlay(TBColors.subtleBorder)
-                inspectorRow("Latency", value: snapshot.state.latencyMs.map { "\($0) ms" } ?? "—")
+                inspectorRow("Latency", value: snapshot.latencyMs.map { "\($0) ms" } ?? "—")
                 Divider().overlay(TBColors.subtleBorder)
                 inspectorRow("Interval", value: "\(refreshIntervalSeconds)s")
                 Divider().overlay(TBColors.subtleBorder)
                 inspectorRow(
                     "Last Synced",
-                    value: snapshot.state.lastUpdated.map { QuickSSHLauncher.relativeTimeString(from: $0) } ?? "Never"
+                    value: snapshot.lastUpdated.map { QuickSSHLauncher.relativeTimeString(from: $0) } ?? "Never"
                 )
                 Divider().overlay(TBColors.subtleBorder)
                 inspectorRow(

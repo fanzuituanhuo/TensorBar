@@ -84,7 +84,8 @@ struct NvidiaSMIParserTests {
         // while only the verifiably idle card counts as free.
         let snapshot = ServerSnapshot(
             config: ServerConfig(name: "lab", sshHost: "lab"),
-            state: .connected(gpus: gpus, updatedAt: Date(), latencyMs: 12)
+            state: .connected,
+            lastSample: ServerSample(gpus: gpus, updatedAt: Date(), latencyMs: 12)
         )
         #expect(snapshot.totalCount == 3)
         #expect(snapshot.freeCount == 1)
@@ -101,7 +102,8 @@ struct NvidiaSMIParserTests {
         ]
         let snapshot = ServerSnapshot(
             config: ServerConfig(name: "lab", sshHost: "lab"),
-            state: .connected(gpus: gpus, updatedAt: Date(), latencyMs: 8)
+            state: .connected,
+            lastSample: ServerSample(gpus: gpus, updatedAt: Date(), latencyMs: 8)
         )
 
         #expect(snapshot.freeCount == 0)
@@ -344,6 +346,78 @@ struct SSHConfigParserTests {
         let hosts = SSHConfigParser.parseHosts(from: config)
         #expect(hosts == ["nct4090", "lab-a100", "lab-h100"])
     }
+
+    @Test("Bounds ssh -G so a slow config cannot block the caller")
+    func boundsEffectivePortResolution() async throws {
+        // Mirrors a `Match exec` rule that sleeps before ssh -G can print anything.
+        let script = """
+        #!/bin/sh
+        sleep 2
+        echo "port 2222"
+        """
+        let executable = try makeExecutableScript(script)
+        defer { try? FileManager.default.removeItem(at: executable.deletingLastPathComponent()) }
+
+        let started = ContinuousClock.now
+        do {
+            let port = try await SSHConfigParser.resolveEffectivePortAsync(
+                for: "custom-gpu",
+                sshExecutablePath: executable.path,
+                timeout: 0.25
+            )
+            Issue.record("expected a timeout, got port \(port)")
+        } catch SSHPortResolutionError.timedOut {
+            // Expected: the probe gives up instead of waiting for ssh to exit.
+        }
+        #expect(started.duration(to: ContinuousClock.now) < .seconds(2))
+    }
+
+    @Test("Closes probe pipe descriptors on timeout even when a grandchild keeps stdout open")
+    func closesProbeDescriptorsOnTimeoutWithGrandchild() async throws {
+        // Child exits immediately while a background grandchild inherits the pipe write ends.
+        let script = """
+        #!/bin/sh
+        sleep 3 &
+        exit 0
+        """
+        let executable = try makeExecutableScript(script)
+        defer { try? FileManager.default.removeItem(at: executable.deletingLastPathComponent()) }
+
+        // Warm up once so any one-time Foundation/GCD descriptors are already open.
+        let warmupLease = SSHReaderLease()
+        do {
+            _ = try await SSHConfigParser.resolveEffectivePortAsync(
+                for: "custom-gpu",
+                sshExecutablePath: executable.path,
+                timeout: 0.15,
+                readerLease: warmupLease
+            )
+            Issue.record("expected warmup probe to time out")
+        } catch SSHPortResolutionError.timedOut {
+        }
+        #expect(await readersBecameIdle(warmupLease))
+
+        let baselineFDs = try countOpenFileDescriptors()
+
+        for _ in 0..<5 {
+            let lease = SSHReaderLease()
+            do {
+                let port = try await SSHConfigParser.resolveEffectivePortAsync(
+                    for: "custom-gpu",
+                    sshExecutablePath: executable.path,
+                    timeout: 0.15,
+                    readerLease: lease
+                )
+                Issue.record("expected timeout, got port \(port)")
+            } catch SSHPortResolutionError.timedOut {
+            }
+            #expect(await readersBecameIdle(lease))
+        }
+
+        // Check immediately while the grandchildren are still sleeping.
+        let afterFDs = try countOpenFileDescriptors()
+        #expect(afterFDs - baselineFDs < 5, "Open FDs grew from \(baselineFDs) to \(afterFDs)")
+    }
 }
 
 @Suite("SSH destination")
@@ -378,6 +452,19 @@ struct SSHDestinationTests {
         #expect(withPort.port == 2222)
         #expect(SSHDestination.parsePortText("022") == .success(22))
         #expect(SSHDestination.parsePortText("") == .success(nil))
+
+        guard case .success(let plain) = SSHDestination.parse(host: "Lab-01", port: nil),
+              case .success(let explicitPort) = SSHDestination.parse(host: "lab-01", port: 22),
+              case .success(let otherPort) = SSHDestination.parse(host: "lab-01", port: 2222),
+              case .success(let user) = SSHDestination.parse(host: "Alice@Lab-01", port: nil),
+              case .success(let sameUser) = SSHDestination.parse(host: "Alice@lab-01", port: 22) else {
+            Issue.record("expected normalized destinations to parse")
+            return
+        }
+        #expect(plain.endpoint == explicitPort.endpoint)
+        #expect(plain.endpoint != otherPort.endpoint)
+        #expect(plain.endpoint != user.endpoint)
+        #expect(user.endpoint == sameUser.endpoint)
     }
 
     @Test("Rejects shell metacharacters and out-of-range ports")
@@ -903,7 +990,8 @@ struct GPUStoreTests {
         let store = GPUStore(
             collector: collector,
             userDefaults: defaults,
-            sshHostsProvider: { [] }
+            sshHostsProvider: { [] },
+            sshPortResolver: { _ in 22 }
         )
         #expect(store.servers.count == 1)
         #expect(store.servers[0].sshHost == "lab")
@@ -926,7 +1014,7 @@ struct GPUStoreTests {
         store.setTheme(.dark)
         #expect(store.theme == .dark)
 
-        let firstSyncTime = store.snapshots[0].state.lastUpdated
+        let firstSyncTime = store.snapshots[0].lastUpdated
         #expect(firstSyncTime != nil)
 
         // Simulate transient SSH error:
@@ -938,7 +1026,7 @@ struct GPUStoreTests {
         #expect(store.hasAnyError == true)
         #expect(store.snapshots[0].isStale == true)
         #expect(store.snapshots[0].state.errorMessage == "连接超时")
-        #expect(store.snapshots[0].state.lastUpdated == firstSyncTime)
+        #expect(store.snapshots[0].lastUpdated == firstSyncTime)
         #expect(store.snapshots[0].gpus.count == 3)
         #expect(store.snapshots[0].availableGPUs.isEmpty)
         #expect(store.snapshots[0].freeCount == 0)
@@ -978,7 +1066,8 @@ struct GPUStoreTests {
         let store = GPUStore(
             collector: collector,
             userDefaults: defaults,
-            sshHostsProvider: { [] }
+            sshHostsProvider: { [] },
+            sshPortResolver: { _ in 22 }
         )
         #expect(store.servers.count == 2)
 
@@ -1034,7 +1123,8 @@ struct GPUStoreTests {
         let store = GPUStore(
             collector: collector,
             userDefaults: defaults,
-            sshHostsProvider: { [] }
+            sshHostsProvider: { [] },
+            sshPortResolver: { _ in 22 }
         )
         let serverID = config.id
 
@@ -1100,7 +1190,8 @@ struct GPUStoreTests {
         let store = GPUStore(
             collector: collector,
             userDefaults: defaults,
-            sshHostsProvider: { [] }
+            sshHostsProvider: { [] },
+            sshPortResolver: { _ in 22 }
         )
         let serverID = config.id
 
@@ -1124,7 +1215,7 @@ struct GPUStoreTests {
     }
 
     @Test("Publishes fast server immediately without waiting for slow server in refreshAll")
-    func publishesFastServerImmediately() async {
+    func publishesFastServerImmediately() async throws {
         let suiteName = "tensorbar.tests.immediate.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
         defer { defaults.removePersistentDomain(forName: suiteName) }
@@ -1156,10 +1247,11 @@ struct GPUStoreTests {
         let store = GPUStore(
             collector: collector,
             userDefaults: defaults,
-            sshHostsProvider: { [] }
+            sshHostsProvider: { [] },
+            sshPortResolver: { _ in 22 }
         )
-        store.addServer(name: "fast-host", sshHost: "fast-host")
-        store.addServer(name: "slow-host", sshHost: "slow-host")
+        try await store.addServer(name: "fast-host", sshHost: "fast-host")
+        try await store.addServer(name: "slow-host", sshHost: "slow-host")
 
         let batchTask = Task { await store.refreshAll() }
         await fastDone.wait()
@@ -1181,7 +1273,7 @@ struct GPUStoreTests {
     }
 
     @Test("Does not save a host or port that cannot be executed safely")
-    func rejectsUnsafeServerOnSave() async {
+    func rejectsUnsafeServerOnSave() async throws {
         let suiteName = "tensorbar.tests.destination.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
         defer { defaults.removePersistentDomain(forName: suiteName) }
@@ -1192,19 +1284,124 @@ struct GPUStoreTests {
         let store = GPUStore(
             collector: collector,
             userDefaults: defaults,
-            sshHostsProvider: { [] }
+            sshHostsProvider: { [] },
+            sshPortResolver: { _ in 22 }
         )
 
-        #expect(store.addServer(name: "bad", sshHost: "nct4090; id") == false)
-        #expect(store.addServer(name: "bad", sshHost: "ok-host", port: 70_000) == false)
+        #expect(try await store.addServer(name: "bad", sshHost: "nct4090; id") == .invalid)
+        #expect(try await store.addServer(name: "bad", sshHost: "ok-host", port: 70_000) == .invalid)
         #expect(store.servers.isEmpty)
 
-        #expect(store.addServer(name: " ", sshHost: " lab-01 ", port: 22))
+        #expect(try await store.addServer(name: " ", sshHost: " lab-01 ", port: 22).isAdded)
         #expect(store.servers.count == 1)
         #expect(store.servers[0].name == "lab-01")
         #expect(store.servers[0].sshHost == "lab-01")
         #expect(store.servers[0].port == 22)
         await store.refreshAll()
+    }
+
+    @Test("Does not save a second server for the same normalized SSH target and port")
+    func rejectsDuplicateSSHTarget() async throws {
+        let suiteName = "tensorbar.tests.duplicate.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let collector = MockCollector { _ in
+            GPUCollectionResult(
+                gpus: [
+                    GPUInfo(
+                        index: 0,
+                        uuid: "GPU-aaaa-0000",
+                        name: "NVIDIA GeForce RTX 4090",
+                        utilizationPercent: 0,
+                        memoryUsedMiB: 20,
+                        memoryTotalMiB: 24564
+                    )
+                ],
+                latencyMs: 1
+            )
+        }
+        let store = GPUStore(
+            collector: collector,
+            userDefaults: defaults,
+            sshHostsProvider: { [] },
+            sshPortResolver: { _ in 22 }
+        )
+
+        #expect(try await store.addServer(name: "First", sshHost: "Lab-01").isAdded)
+        #expect(try await store.addServer(name: "Second", sshHost: "lab-01", port: 22) == .duplicate)
+        #expect(try await store.addServer(name: "Third", sshHost: " lab-01 ") == .duplicate)
+        #expect(try await store.addServer(name: "Custom port", sshHost: "lab-01", port: 2222).isAdded)
+        #expect(try await store.addServer(name: "Other user", sshHost: "Alice@lab-01").isAdded)
+        #expect(try await store.addServer(name: "Same user", sshHost: "Alice@LAB-01", port: 22) == .duplicate)
+        #expect(store.servers.map(\.name) == ["First", "Custom port", "Other user"])
+        #expect(store.snapshots.count == 3)
+    }
+
+    @Test("Deduplicates omitted port against OpenSSH effective port for custom-port alias")
+    func deduplicatesUsingOpenSSHEffectivePort() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tensorbar-ssh-config-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let configURL = tempDir.appendingPathComponent("config")
+        let configText = """
+        Host custom-gpu
+            HostName 10.0.0.5
+            Port 10708
+        """
+        try configText.write(to: configURL, atomically: true, encoding: .utf8)
+
+        #expect(try await SSHConfigParser.resolveEffectivePortAsync(
+            for: "custom-gpu",
+            configURL: configURL
+        ) == 10708)
+        #expect(try await SSHConfigParser.resolveEffectivePortAsync(
+            for: "unlisted-host",
+            configURL: configURL
+        ) == 22)
+
+        let collector = MockCollector { _ in
+            GPUCollectionResult(gpus: [], latencyMs: 1)
+        }
+
+        // Case 1: Add alias with omitted port first -> explicit 10708 is duplicate, explicit 22 is distinct.
+        let suiteA = "tensorbar.tests.effectiveport.a.\(UUID().uuidString)"
+        let defaultsA = UserDefaults(suiteName: suiteA)!
+        defer { defaultsA.removePersistentDomain(forName: suiteA) }
+
+        let storeA = GPUStore(
+            collector: collector,
+            userDefaults: defaultsA,
+            sshHostsProvider: { ["custom-gpu"] },
+            sshPortResolver: { try await SSHConfigParser.resolveEffectivePortAsync(for: $0, configURL: configURL) }
+        )
+
+        #expect(try await storeA.addServer(name: "Alias", sshHost: "custom-gpu").isAdded)
+        #expect(try await storeA.addServer(name: "Explicit 10708", sshHost: "custom-gpu", port: 10708) == .duplicate)
+        #expect(try await storeA.addServer(name: "Explicit 22", sshHost: "custom-gpu", port: 22).isAdded)
+        #expect(try await storeA.addServer(name: "Explicit 22 dup", sshHost: "custom-gpu", port: 22) == .duplicate)
+        #expect(storeA.servers.map(\.name) == ["Alias", "Explicit 22"])
+
+        // Case 2: Add explicit 10708 first -> omitted port is recognized as duplicate; explicit 22 is allowed.
+        let suiteB = "tensorbar.tests.effectiveport.b.\(UUID().uuidString)"
+        let defaultsB = UserDefaults(suiteName: suiteB)!
+        defer { defaultsB.removePersistentDomain(forName: suiteB) }
+
+        let storeB = GPUStore(
+            collector: collector,
+            userDefaults: defaultsB,
+            sshHostsProvider: { ["custom-gpu"] },
+            sshPortResolver: { try await SSHConfigParser.resolveEffectivePortAsync(for: $0, configURL: configURL) }
+        )
+
+        #expect(try await storeB.addServer(name: "Explicit 10708", sshHost: "custom-gpu", port: 10708).isAdded)
+        #expect(try await storeB.addServer(name: "Alias", sshHost: "custom-gpu") == .duplicate)
+        #expect(try await storeB.addServer(name: "Explicit 22", sshHost: "custom-gpu", port: 22).isAdded)
+        #expect(storeB.servers.map(\.name) == ["Explicit 10708", "Explicit 22"])
+        #expect(storeA.snapshots.count == 2)
+        #expect(storeB.snapshots.count == 2)
     }
 
     @Test("Keeps an unavailable process query distinct from an empty process list")
@@ -1229,7 +1426,8 @@ struct GPUStoreTests {
         let store = GPUStore(
             collector: collector,
             userDefaults: defaults,
-            sshHostsProvider: { [] }
+            sshHostsProvider: { [] },
+            sshPortResolver: { _ in 22 }
         )
 
         await store.refreshAll()
@@ -1237,6 +1435,128 @@ struct GPUStoreTests {
         #expect(store.snapshots.count == 1)
         #expect(store.snapshots[0].processes.isEmpty)
         #expect(store.snapshots[0].processQueryStatus == .unavailable)
+    }
+
+    @Test("Leaves the add form retryable when ssh -G cannot resolve the port")
+    func reportsUnresolvedPort() async throws {
+        let suiteName = "tensorbar.tests.unresolved.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let store = GPUStore(
+            collector: MockCollector { _ in GPUCollectionResult(gpus: [], latencyMs: 1) },
+            userDefaults: defaults,
+            sshHostsProvider: { [] },
+            sshPortResolver: { _ in throw SSHPortResolutionError.timedOut }
+        )
+
+        #expect(try await store.addServer(name: "lab", sshHost: "lab") == .unresolvedPort)
+        #expect(store.servers.isEmpty)
+    }
+
+    @Test("Cancelling the add task stops resolving and saves nothing")
+    func cancelsPendingAdd() async throws {
+        let suiteName = "tensorbar.tests.canceladd.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let store = GPUStore(
+            collector: MockCollector { _ in GPUCollectionResult(gpus: [], latencyMs: 1) },
+            userDefaults: defaults,
+            sshHostsProvider: { [] },
+            sshPortResolver: { _ in
+                try await Task.sleep(for: .seconds(30))
+                return 22
+            }
+        )
+
+        let task = Task { try await store.addServer(name: "lab", sshHost: "lab") }
+        try await Task.sleep(for: .milliseconds(20))
+        task.cancel()
+
+        do {
+            _ = try await task.value
+            Issue.record("expected cancellation")
+        } catch is CancellationError {
+        }
+        #expect(store.servers.isEmpty)
+    }
+
+    @Test("Concurrent adds for the same target save only one server")
+    func concurrentAddsDeduplicateToSingleServer() async throws {
+        let suiteName = "tensorbar.tests.concurrentadd.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let enteredFirst = AsyncGate()
+        let enteredSecond = AsyncGate()
+        let release = AsyncGate()
+        let callCounter = LockedCounter()
+
+        let store = GPUStore(
+            collector: MockCollector { _ in GPUCollectionResult(gpus: [], latencyMs: 1) },
+            userDefaults: defaults,
+            sshHostsProvider: { [] },
+            sshPortResolver: { _ in
+                let call = callCounter.next()
+                if call == 1 {
+                    await enteredFirst.open()
+                } else if call == 2 {
+                    await enteredSecond.open()
+                }
+                await release.wait()
+                return 10708
+            }
+        )
+
+        let firstTask = Task { try await store.addServer(name: "First", sshHost: "custom-gpu") }
+        let secondTask = Task { try await store.addServer(name: "Second", sshHost: "CUSTOM-GPU") }
+
+        await enteredFirst.wait()
+        await enteredSecond.wait()
+        await release.open()
+
+        let firstOutcome = try await firstTask.value
+        let secondOutcome = try await secondTask.value
+        let outcomes = [firstOutcome, secondOutcome]
+
+        #expect(outcomes.filter(\.isAdded).count == 1)
+        #expect(outcomes.filter { $0 == .duplicate }.count == 1)
+        #expect(store.servers.count == 1)
+    }
+
+    @Test("Cancelling right as port resolution returns still saves nothing")
+    func cancelsAddEvenWhenResolverIgnoresCancellationAndSucceeds() async throws {
+        let suiteName = "tensorbar.tests.cancelrace.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let enteredResolver = AsyncGate()
+        let releaseResolver = AsyncGate()
+
+        let store = GPUStore(
+            collector: MockCollector { _ in GPUCollectionResult(gpus: [], latencyMs: 1) },
+            userDefaults: defaults,
+            sshHostsProvider: { [] },
+            sshPortResolver: { _ in
+                await enteredResolver.open()
+                // Intentionally ignore Task cancellation and return a valid port.
+                await releaseResolver.wait()
+                return 10708
+            }
+        )
+
+        let task = Task { try await store.addServer(name: "lab", sshHost: "lab") }
+        await enteredResolver.wait()
+        task.cancel()
+        await releaseResolver.open()
+
+        do {
+            let outcome = try await task.value
+            Issue.record("expected CancellationError, got \(outcome)")
+        } catch is CancellationError {
+        }
+        #expect(store.servers.isEmpty)
     }
 
     @Test("Persists welcome screen on launch preference")

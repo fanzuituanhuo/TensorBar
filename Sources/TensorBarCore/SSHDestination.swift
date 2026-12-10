@@ -8,12 +8,26 @@ public enum SSHDestinationError: Error, Equatable, Sendable {
 
 /// An SSH destination that is safe to save and to pass to `ssh`.
 public struct SSHDestination: Sendable, Equatable {
+    /// Polling identity. Hostname is compared case-insensitively while username keeps its case; port is the effective SSH port.
+    public struct Endpoint: Hashable, Sendable {
+        public let host: String
+        public let port: Int
+    }
+
     public let host: String
     public let port: Int?
 
     private init(host: String, port: Int?) {
         self.host = host
         self.port = port
+    }
+
+    public func endpoint(defaultPort: Int = 22) -> Endpoint {
+        Endpoint(host: Self.canonicalHost(host), port: port ?? defaultPort)
+    }
+
+    public var endpoint: Endpoint {
+        endpoint(defaultPort: 22)
     }
 
     public static func parse(host: String, port: Int?) -> Result<SSHDestination, SSHDestinationError> {
@@ -77,6 +91,20 @@ public struct SSHDestination: Sendable, Equatable {
         words.append("--")
         words.append(Self.posixSingleQuoted(Self.openSSHHost(from: host)))
         return words.joined(separator: " ")
+    }
+
+    /// Hostname portion is lowercased so `Lab-01` and `lab-01` are one target. A `user@` prefix is preserved as typed.
+    static func canonicalHost(_ host: String) -> String {
+        let userPrefix: Substring
+        let destination: Substring
+        if let at = host.firstIndex(of: "@") {
+            userPrefix = host[...at]
+            destination = host[host.index(after: at)...]
+        } else {
+            userPrefix = ""
+            destination = Substring(host)
+        }
+        return String(userPrefix) + destination.lowercased()
     }
 
     /// OpenSSH keeps brackets in the hostname it resolves, so drop the pair around an IPv6 literal.
