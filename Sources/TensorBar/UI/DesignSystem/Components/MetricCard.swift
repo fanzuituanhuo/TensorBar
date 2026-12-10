@@ -19,14 +19,13 @@ struct MetricCard: View {
                 .lineLimit(1)
                 .minimumScaleFactor(0.8)
 
-            if let subtitle {
-                Text(subtitle)
-                    .font(TBTypography.micro)
-                    .foregroundStyle(TBColors.textTertiary)
-                    .lineLimit(1)
-            }
+            // Always reserve the subtitle line so cards in a row share one height.
+            Text(subtitle ?? " ")
+                .font(TBTypography.micro)
+                .foregroundStyle(TBColors.textTertiary)
+                .lineLimit(1)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .padding(.horizontal, TBSpacing.md)
         .padding(.vertical, TBSpacing.md)
         .background(TBColors.surface, in: RoundedRectangle(cornerRadius: TBSpacing.cardRadius, style: .continuous))
