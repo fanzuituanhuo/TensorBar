@@ -1,58 +1,180 @@
+<div align="center">
+
+<img src="docs/assets/icon.png" width="108" height="108" alt="TensorBar App Icon" />
+
 # TensorBar
 
-**TensorBar — Your Compute, at a Glance.**
+**Your compute, at a glance.**
 
-轻量级原生 macOS 菜单栏与桌面端远程 GPU 监控应用。免装远端 Agent，直接通过本机 OpenSSH 实时查看实验室/集群的 GPU 状态、计算进程，并在显存释放或任务退出时推送系统通知。
+A native macOS workspace for remote computing.
 
-## 核心功能
+<p>
+  <img src="https://img.shields.io/badge/platform-macOS%2026.4%2B-111827?style=flat-square" alt="Platform macOS 26.4+" />
+  <img src="https://img.shields.io/badge/language-Swift%206-F05138?style=flat-square" alt="Language Swift 6" />
+  <img src="https://img.shields.io/badge/architecture-Agentless%20SSH-3B82F6?style=flat-square" alt="Architecture Agentless SSH" />
+</p>
 
-### 实时监控与工作区
-- **菜单栏实时摘要**：状态栏常驻显示当前空闲卡数 / 总卡数（如 `3/8 GPU`），点击弹出轻量面板快速查看。
-- **免装代理 SSH 采集**：通过本机 OpenSSH（`BatchMode=yes`）单次往返采集 `nvidia-smi` 与 `ps` 信息，支持从 `~/.ssh/config` 一键导入别名（如 `lab-4090-01`），也支持自定义端口与 IPv6。
-- **单卡状态与剩余显存**：直观区分 `Available / Light / Busy / Unknown`，同时展示算力利用率、已用/总显存与可用显存（`free`）、温度、功耗及可折叠的历史利用率曲线。
-- **一键复制与快捷终端**：一键复制 `CUDA_VISIBLE_DEVICES=...`（全部空闲卡或指定卡），或直接拉起终端 SSH 连接主机。
-- **多服务器管理**：支持多台主机并行刷新与独立启停、自定义刷新间隔（5s–60s）；离线或超时时保留上次缓存读数并清晰标注 `Stale`。
+<p>
+  <strong>English</strong> · <a href="README_zh.md">简体中文</a>
+</p>
 
-### GPU 进程与 Process Inspector
-- **任务级进程列表**：展示每个计算进程的脚本/命令名（如 `train.py`）、`PID`、用户（按用户区分色点，当前 SSH 登录用户带 `You` 标记）、运行时长（`Elapsed`）与显存占用条。
-- **快捷筛选**：支持 `All Processes`、`My Processes`、`Selected GPU` 三个视图一键切换。
-- **右侧上下文 Inspector**：根据选择在 **Host / GPU / Process** 视图间切换；点击进程可直接查看完整启动命令（自动对 `--token`、`API_KEY=` 等敏感参数脱敏）并一键复制。
+<p>
+  <a href="#getting-started">Installation</a> ·
+  <a href="#features">Features</a> ·
+  <a href="#screenshots">Screenshots</a> ·
+  <a href="#roadmap">Roadmap</a>
+</p>
 
-### GPU Watch（原生通知与告警历史）
-- **自定义规则**：支持配置多条独立规则，涵盖 **GPU 空闲**、**可用显存 ≥ 指定 GB**、**我的进程退出 / 释放 GPU**，可按主机、指定 GPU 或命令关键词过滤。
-- **防抖与抗误报**：仅在状态变化并连续满足 N 次有效刷新后触发；通过远端完整 `ps` 列表区分“释放 GPU”与“进程退出”，释放 GPU 后继续跟踪同一进程，等 `ps` 确认其真正退出时再通知一次，并处理 PID 复用、未知指标与 SSH 断线等边界。
-- **免打扰与通知历史**：支持设置每日免打扰时段（静默记录不弹窗），保留最近告警历史，点击 macOS 通知横幅或历史记录可直接定位到对应主机与 GPU。
+<br />
 
-## 构建与运行
+<img src="docs/screenshots/workspace-dark.png" alt="TensorBar Three-Column Workspace" width="900" />
 
-需要 **macOS 26.4** 或更新版本、Swift 6 工具链，以及已配置免密登录的远程 Linux GPU 主机。
+</div>
 
-### 方式一：打包并安装 `.app`（推荐，通知功能需从 `.app` 运行）
+---
+
+## Why TensorBar?
+
+If you train models across lab servers or cloud instances, checking GPU availability usually means keeping half a dozen SSH terminals open or deploying heavy server-side exporters just to see who is on which card.
+
+TensorBar stays out of your way:
+
+- **Zero server setup.** Uses your existing `~/.ssh/config` and `nvidia-smi` — nothing to install or maintain on remote hosts.
+- **Menu bar speed, workspace depth.** Glance at free GPUs from the macOS menu bar, or open the three-column workspace for live charts and process inspection.
+- **Local-first by design.** Credentials, SSH aliases, and telemetry stay strictly on your Mac.
+
+---
+
+## Features
+
+### Live Menu Bar & Multi-Host Workspace
+- **Menu Bar Summary** — Displays live free/total GPU counts (e.g. `3/8 GPU`) with a compact popover for quick status checks.
+- **Agentless SSH Collection** — Fetches `nvidia-smi` and `ps` in a single `BatchMode=yes` OpenSSH round-trip. Supports `~/.ssh/config` aliases, custom ports, and IPv6.
+- **Card-Level Telemetry** — Classifies GPUs as `Available`, `Light`, `Busy`, or `Unknown`, showing utilization, free/used VRAM, temperature, power draw, and collapsible Swift Charts history.
+- **One-Click Workflows** — Copy UUID-safe `CUDA_VISIBLE_DEVICES=...` strings or jump straight into Terminal via Quick SSH.
+- **Resilient Polling** — Parallel host refreshes with configurable intervals (5s–60s). Offline or timed-out hosts preserve their last cached readings marked as `Stale`.
+
+### Process Inspector
+- **Task-Level Visibility** — Displays script/command names (e.g. `train.py`), `PID`, owner (with `You` badge for your SSH login user), elapsed time, and per-process VRAM bars.
+- **Fast Filtering** — Switch between `All Processes`, `My Processes`, and `Selected GPU`.
+- **Command Redaction** — Inspect full launch commands in the right-hand Inspector with sensitive flags (`--token`, `API_KEY=`, etc.) automatically redacted before display or copy.
+
+### GPU Watch & Alerts
+- **Flexible Rules** — Get notified when GPUs become idle, free VRAM exceeds a threshold (GB), or your own training process releases a GPU / exits (with optional command keyword filters).
+- **Debounce & False-Positive Protection** — Confirms rules across N consecutive valid polls and cross-checks full `ps` output (`livePIDs`) to distinguish "released GPU" from "actually exited", including PID reuse handling.
+- **Quiet Hours & Deep Links** — Silence banners during scheduled hours while still logging alert history. Clicking a notification jumps directly to the target host and GPU.
+
+---
+
+## Screenshots
+
+| Dark Mode · GPU Inspector | Light Mode · Host Inspector |
+| :---: | :---: |
+| <img src="docs/screenshots/workspace-dark.png" alt="TensorBar Dark Mode with GPU Inspector" width="440" /> | <img src="docs/screenshots/workspace-light.jpg" alt="TensorBar Light Mode with Host Inspector" width="440" /> |
+
+> **Tip:** You can preview the entire UI offline with sanitized mock data using `--demo` mode (see below).
+
+---
+
+## Getting Started
+
+### Requirements
+- **macOS 26.4** or later
+- **Swift 6.0** toolchain
+- Remote Linux NVIDIA GPU hosts accessible via passwordless OpenSSH (`BatchMode=yes`)
+
+### Build & Install `.app` (Recommended)
+
+> Building as a `.app` bundle is recommended so macOS notifications (`UNUserNotificationCenter`) and the app icon work properly.
 
 ```bash
+git clone https://github.com/fanzuituanhuo/TensorBar.git
+cd TensorBar
+
 ./scripts/build-app.sh
 rm -rf /Applications/TensorBar.app && cp -R dist/TensorBar.app /Applications/TensorBar.app
 open /Applications/TensorBar.app
 ```
 
-### 方式二：直接用 SwiftPM 运行
+### Run via SwiftPM
 
 ```bash
 swift run TensorBar
 ```
 
-### 演示模式（用于预览与脱敏截图）
+### Demo Mode (Offline Preview)
 
-使用内置模拟数据离线启动，不读取 `~/.ssh/config`，不发起 SSH 连接，也不会修改真实配置：
+Launch with isolated mock hosts (`lab-4090-01` and `cluster-a100`), processes, chart history, and sample alerts without reading `~/.ssh/config` or touching your real preferences:
 
 ```bash
 open -n /Applications/TensorBar.app --args --demo
-# 或
+# or
 TENSORBAR_DEMO=1 /Applications/TensorBar.app/Contents/MacOS/TensorBar
 ```
 
-### 运行单元测试
+### Run Tests
 
 ```bash
 swift test
 ```
+
+---
+
+## Architecture
+
+TensorBar separates core SSH collection, parsing, and state management (`TensorBarCore`) from the native SwiftUI + AppKit interface (`TensorBar`).
+
+```
+┌──────────────────────────────────┐
+│  MenuBarExtra & 3-Column UI      │  SwiftUI · AppKit · Swift Charts
+└────────────────┬─────────────────┘
+                 │ observes
+┌────────────────▼─────────────────┐
+│  GPUStore & GPUWatchEngine       │  Single-source snapshots · In-memory history · Rules
+└────────────────┬─────────────────┘
+                 │ polls in parallel
+┌────────────────▼─────────────────┐
+│  SSHGPUCollector & Parser        │  OpenSSH (BatchMode=yes) → nvidia-smi + ps
+└──────────────────────────────────┘
+```
+
+- **`TensorBarCore`** — `GPUStore`, `SSHGPUCollector`, `NvidiaSMIParser`, `SSHConfigParser`, `GPUWatchEngine`, `CommandRedactor`, and `DemoMode`.
+- **`TensorBar`** — Menu bar popover, three-column `NavigationSplitView` workspace, Process Inspector, and native notification bridge.
+
+---
+
+## Roadmap
+
+TensorBar is evolving from a GPU monitor into a complete **Observe → Operate → Experiment** workspace for remote computing:
+
+### Shipped
+- [x] **Observe** — Agentless multi-host SSH polling (`~/.ssh/config`), menu bar summary, three-column workspace, Process Inspector, and GPU Watch alerts.
+
+### Next
+- [ ] **Observe · GPU Intelligence & Cluster Overview** — Pool all hosts into one compute view, match GPUs by VRAM/count requirements, and detect zombie/hung processes.
+- [ ] **Operate · Remote Finder** — Finder-style remote file browser with drag-and-drop transfers, quick preview, and checkpoint management.
+- [ ] **Operate · SSH Workspace** — Built-in terminal, Tmux session manager, saved commands, and Conda environment management.
+- [ ] **Operate · Port Forwarding Manager** — Visual SSH tunnel manager for Jupyter, TensorBoard, and remote web services.
+- [ ] **Experiment · Experiment Manager** — Launch runs on selected GPUs, stream live logs, track training progress/loss, and manage checkpoints.
+
+See [ROADMAP.md](ROADMAP.md) for the full product roadmap.
+
+---
+
+## Contributing
+
+Contributions, bug reports, and feature ideas are welcome!
+
+1. Fork the repository and create a feature branch.
+2. Run `swift test` to make sure all core tests pass.
+3. Open a Pull Request with a clear summary of the problem and change.
+
+---
+
+## License
+
+MIT License — see [LICENSE](LICENSE) for details *(add a `LICENSE` file if you haven't yet)*.
+
+<div align="center">
+  <sub>Built with Swift. Designed for researchers.</sub>
+</div>
