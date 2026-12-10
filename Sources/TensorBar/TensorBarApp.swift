@@ -32,7 +32,9 @@ struct TensorBarApp: App {
     @State private var didCheckStartupPresentation = false
 
     init() {
-        let gpuStore = GPUStore()
+        let isDemo = CommandLine.arguments.contains("--demo")
+            || ProcessInfo.processInfo.environment["TENSORBAR_DEMO"] == "1"
+        let gpuStore = isDemo ? GPUStore.makeDemo() : GPUStore()
         gpuStore.startPolling()
         _store = State(initialValue: gpuStore)
     }

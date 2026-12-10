@@ -23,7 +23,7 @@ public final class GPUStore {
     /// In-memory time-series history keyed by server ID -> GPU history key -> samples.
     /// The history key is the GPU UUID (see `GPUInfo.historyKey`) so index reordering
     /// never mixes two physical cards into one curve.
-    private var metricHistory: [UUID: [String: [GPUMetricSample]]] = [:]
+    var metricHistory: [UUID: [String: [GPUMetricSample]]] = [:]
 
     private let collector: any GPUCollector
     private let userDefaults: UserDefaults
@@ -445,6 +445,23 @@ public final class GPUStore {
             snapshots[idx].state = .error(
                 message: error.localizedDescription,
                 failedAt: Date()
+            )
+        }
+    }
+
+    func applyDemoSnapshots(_ items: [(ServerConfig, GPUCollectionResult)]) {
+        servers = items.map(\.0)
+        snapshots = items.map { server, collection in
+            ServerSnapshot(
+                config: server,
+                state: .connected,
+                lastSample: ServerSample(
+                    gpus: collection.gpus,
+                    processes: collection.processes,
+                    processQueryStatus: collection.processQueryStatus,
+                    updatedAt: collection.collectedAt,
+                    latencyMs: collection.latencyMs
+                )
             )
         }
     }

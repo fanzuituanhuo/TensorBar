@@ -1691,3 +1691,20 @@ struct ProcessDetailsTests {
         #expect(process.displayName == "python")
     }
 }
+
+@Suite("Demo mode")
+struct DemoModeTests {
+    @Test("Builds isolated demo store with servers, processes, and chart history")
+    @MainActor
+    func buildsDemoStore() async {
+        let store = GPUStore.makeDemo()
+        #expect(store.showWelcomeOnLaunch == false)
+        #expect(store.servers.count == 2)
+        await store.refreshAll()
+        #expect(store.totalGPUCount == 12)
+        #expect(store.freeGPUCount == 5)
+        let firstServer = store.snapshots[0]
+        #expect(firstServer.processes.count == 6)
+        #expect(!store.history(for: firstServer.id, gpuID: firstServer.gpus[0].historyKey, range: .oneHour).isEmpty)
+    }
+}
