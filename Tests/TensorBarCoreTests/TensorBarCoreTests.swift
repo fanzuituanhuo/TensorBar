@@ -711,6 +711,51 @@ struct SSHCollectorOutputTests {
         #expect(await readersBecameIdle(readers))
         #expect(readers.isIdle)
     }
+
+    @Test("Does not leak pipe file descriptors across repeated collections")
+    func doesNotLeakFileDescriptorsAcrossRepeatedCollections() async throws {
+        let line = "0, GPU-11111111-2222-3333-4444-555555555550, NVIDIA GeForce RTX 4090, 0, 20, 24564, 33, 19.42, 450.00"
+        let script = """
+        #!/bin/sh
+        printf '%s\\n%s\\n%s\\n%s\\n0\\n%s\\n' \
+          '\(line)' \
+          '\(NvidiaSMIParser.gpusDoneSectionMarker)' \
+          '\(NvidiaSMIParser.appsSectionMarker)' \
+          '\(NvidiaSMIParser.appsStatusSectionMarker)' \
+          '\(NvidiaSMIParser.usersSectionMarker)'
+        """
+        let executable = try makeExecutableScript(script)
+        defer { try? FileManager.default.removeItem(at: executable.deletingLastPathComponent()) }
+
+        let collector = SSHGPUCollector(
+            sshExecutablePath: executable.path,
+            connectTimeoutSeconds: 2,
+            commandTimeoutSeconds: 5
+        )
+        let server = ServerConfig(name: "lab", sshHost: "nct4090")
+
+        // Warm up once so any one-time Foundation/GCD descriptors are already open.
+        let warmupReaders = SSHReaderLease()
+        _ = try await collector.collect(from: server, readerLease: warmupReaders)
+        #expect(await readersBecameIdle(warmupReaders))
+
+        let baselineFDs = try countOpenFileDescriptors()
+
+        for _ in 0..<40 {
+            let readers = SSHReaderLease()
+            let result = try await collector.collect(from: server, readerLease: readers)
+            #expect(result.gpus.count == 1)
+            #expect(await readersBecameIdle(readers))
+        }
+
+        let afterFDs = try countOpenFileDescriptors()
+        // A 2-FD-per-run leak would grow by +80; allow small ambient variance from parallel tests.
+        #expect(afterFDs - baselineFDs < 10, "Open FDs grew from \(baselineFDs) to \(afterFDs)")
+    }
+}
+
+private func countOpenFileDescriptors() throws -> Int {
+    try FileManager.default.contentsOfDirectory(atPath: "/dev/fd").count
 }
 
 private struct GrandchildPipeHolder {

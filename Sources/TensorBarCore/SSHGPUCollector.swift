@@ -175,44 +175,6 @@ public struct SSHGPUCollector: GPUCollector {
         let timedOut: Bool
     }
 
-    private final class ProcessState: @unchecked Sendable {
-        private let lock = NSLock()
-        private var finished = false
-        private var pendingResult: Result<CommandRunResult, Error>?
-        private var continuation: CheckedContinuation<CommandRunResult, Error>?
-
-        /// Registers the continuation. If a result (for example cancellation) was
-        /// recorded before registration, it is delivered immediately.
-        func setContinuation(_ continuation: CheckedContinuation<CommandRunResult, Error>) {
-            lock.lock()
-            if finished, let result = pendingResult {
-                pendingResult = nil
-                lock.unlock()
-                continuation.resume(with: result)
-                return
-            }
-            self.continuation = continuation
-            lock.unlock()
-        }
-
-        func resumeOnce(with result: Result<CommandRunResult, Error>) {
-            lock.lock()
-            guard !finished else {
-                lock.unlock()
-                return
-            }
-            finished = true
-            if let continuation {
-                self.continuation = nil
-                lock.unlock()
-                continuation.resume(with: result)
-            } else {
-                pendingResult = result
-                lock.unlock()
-            }
-        }
-    }
-
     private final class CapturedStream: @unchecked Sendable {
         private let lock = NSLock()
         private var data = Data()
@@ -236,133 +198,6 @@ public struct SSHGPUCollector: GPUCollector {
         }
     }
 
-    /// Waits until stdout EOF, stderr EOF, and process termination have all been observed.
-    private final class CompletionGate: @unchecked Sendable {
-        private let lock = NSLock()
-        private var remaining: Int
-        private var exitCode: Int32 = 0
-        private let onComplete: @Sendable (Int32) -> Void
-
-        init(signals: Int, onComplete: @escaping @Sendable (Int32) -> Void) {
-            self.remaining = signals
-            self.onComplete = onComplete
-        }
-
-        func signal(exitCode: Int32? = nil) {
-            lock.lock()
-            if let exitCode {
-                self.exitCode = exitCode
-            }
-            remaining -= 1
-            let shouldFinish = remaining == 0
-            let code = self.exitCode
-            lock.unlock()
-            if shouldFinish {
-                onComplete(code)
-            }
-        }
-    }
-
-    /// Lets the cancellation handler stop readers that are created later in `runProcess`.
-    private final class ReaderStopBox: @unchecked Sendable {
-        private let lock = NSLock()
-        private var stop: (@Sendable () -> Void)?
-        private var fired = false
-
-        func set(_ stop: @escaping @Sendable () -> Void) {
-            lock.lock()
-            self.stop = stop
-            let shouldStop = fired
-            lock.unlock()
-            if shouldStop { stop() }
-        }
-
-        func call() {
-            lock.lock()
-            fired = true
-            let stop = stop
-            lock.unlock()
-            stop?()
-        }
-    }
-
-    /// Holds the timeout task so it can be cancelled from the completion gate
-    /// (or from the cancellation handler) regardless of declaration order.
-    private final class TimeoutTaskBox: @unchecked Sendable {
-        private let lock = NSLock()
-        private var task: Task<Void, Never>?
-        private var fired = false
-
-        func set(_ task: Task<Void, Never>) {
-            lock.lock()
-            self.task = task
-            let shouldCancel = fired
-            lock.unlock()
-            if shouldCancel { task.cancel() }
-        }
-
-        func cancel() {
-            lock.lock()
-            fired = true
-            let task = task
-            lock.unlock()
-            task?.cancel()
-        }
-    }
-
-    /// Serializes cancellation/timeout against process startup. A launch that loses
-    /// the race is never performed, so cancellation before startup cannot spawn ssh.
-    private final class LaunchGate: @unchecked Sendable {
-        private let lock = NSLock()
-        private var stopped = false
-        private var launched = false
-
-        /// Marks the process as aborted. Returns whether the process had already launched,
-        /// in which case the caller is responsible for terminating it.
-        func stop() -> Bool {
-            lock.lock()
-            stopped = true
-            let launched = launched
-            lock.unlock()
-            return launched
-        }
-
-        /// Runs `body` unless stopped. Returns false when the launch was skipped.
-        func launch(_ body: () throws -> Void) throws -> Bool {
-            lock.lock()
-            defer { lock.unlock() }
-            guard !stopped else { return false }
-            try body()
-            launched = true
-            return true
-        }
-    }
-
-    /// Closes the parent's write ends exactly once, even when cleanup paths race.
-    private final class PipeWriteEnds: @unchecked Sendable {
-        private let lock = NSLock()
-        private let handles: [FileHandle]
-        private var closed = false
-
-        init(_ handles: [FileHandle]) {
-            self.handles = handles
-        }
-
-        func close() {
-            lock.lock()
-            guard !closed else {
-                lock.unlock()
-                return
-            }
-            closed = true
-            let handles = handles
-            lock.unlock()
-            for handle in handles {
-                try? handle.close()
-            }
-        }
-    }
-
     /// Drains a pipe without parking a thread until EOF.
     /// `stop()` cancels the dispatch source so a grandchild holding the write end cannot
     /// keep a reader alive after timeout or cancellation.
@@ -374,7 +209,9 @@ public struct SSHGPUCollector: GPUCollector {
         private let queue = DispatchQueue(label: "tensorbar.ssh-pipe")
         private let lock = NSLock()
         private var source: DispatchSourceRead?
+        private var stopped = false
         private var didFinish = false
+        private var handleClosed = false
 
         init(
             handle: FileHandle,
@@ -389,14 +226,18 @@ public struct SSHGPUCollector: GPUCollector {
         }
 
         func start() {
+            lock.lock()
+            if stopped {
+                lock.unlock()
+                closeHandleOnce()
+                return
+            }
             let fd = handle.fileDescriptor
             let flags = fcntl(fd, F_GETFL)
             if flags >= 0 {
                 _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
             }
-
             let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
-            lock.lock()
             self.source = source
             lock.unlock()
 
@@ -412,9 +253,14 @@ public struct SSHGPUCollector: GPUCollector {
 
         func stop() {
             lock.lock()
+            stopped = true
             let source = source
             lock.unlock()
-            source?.cancel()
+            if let source {
+                source.cancel()
+            } else {
+                closeHandleOnce()
+            }
         }
 
         private func drain() {
@@ -447,9 +293,270 @@ public struct SSHGPUCollector: GPUCollector {
                 return
             }
             didFinish = true
+            self.source = nil
             lock.unlock()
+            closeHandleOnce()
             readerLease.end()
             onEOF()
+        }
+
+        private func closeHandleOnce() {
+            lock.lock()
+            if handleClosed {
+                lock.unlock()
+                return
+            }
+            handleClosed = true
+            lock.unlock()
+            try? handle.close()
+        }
+    }
+
+    /// Owns the full lifecycle of a single subprocess invocation (launch, pipe draining,
+    /// timeout, cancellation, and result delivery) under one lock and one shared cleanup path.
+    private final class ProcessSession: @unchecked Sendable {
+        private let process: Process
+        private let writeEnds: [FileHandle]
+        private let stdoutCapture: CapturedStream
+        private let stderrCapture: CapturedStream
+        private let timeoutSeconds: Int
+        private let readerLease: SSHReaderLease
+        private let stdoutReadHandle: FileHandle
+        private let stderrReadHandle: FileHandle
+
+        private let lock = NSLock()
+        private var finished = false
+        private var launched = false
+        private var writeEndsClosed = false
+        private var remainingSignals = 3 // stdout EOF + stderr EOF + process exit
+        private var exitCode: Int32 = 0
+        private var continuation: CheckedContinuation<CommandRunResult, Error>?
+        private var pendingResult: Result<CommandRunResult, Error>?
+        private var timeoutTask: Task<Void, Never>?
+        private var drainers: [PipeDrainer] = []
+
+        init(
+            executablePath: String,
+            arguments: [String],
+            timeoutSeconds: Int,
+            readerLease: SSHReaderLease
+        ) {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: executablePath)
+            process.arguments = arguments
+
+            let stdoutPipe = Pipe()
+            let stderrPipe = Pipe()
+            process.standardOutput = stdoutPipe
+            process.standardError = stderrPipe
+            process.standardInput = FileHandle.nullDevice
+
+            self.process = process
+            self.writeEnds = [
+                stdoutPipe.fileHandleForWriting,
+                stderrPipe.fileHandleForWriting
+            ]
+            self.stdoutReadHandle = stdoutPipe.fileHandleForReading
+            self.stderrReadHandle = stderrPipe.fileHandleForReading
+            self.stdoutCapture = CapturedStream(maxBytes: CollectedOutputBuffer.maxBytes)
+            self.stderrCapture = CapturedStream(maxBytes: CollectedOutputBuffer.maxBytes)
+            self.timeoutSeconds = timeoutSeconds
+            self.readerLease = readerLease
+        }
+
+        func start(continuation: CheckedContinuation<CommandRunResult, Error>) {
+            // 1. Register continuation or deliver an already-recorded terminal result (e.g. early cancel).
+            lock.lock()
+            if finished, let result = pendingResult {
+                pendingResult = nil
+                lock.unlock()
+                continuation.resume(with: result)
+                return
+            }
+            self.continuation = continuation
+            lock.unlock()
+
+            if Task.isCancelled {
+                cancel()
+                return
+            }
+
+            // 2. Wire pipe drainers and process termination handler before launch so a
+            //    chatty child cannot fill a pipe before anyone reads it.
+            //    Use weak self in callbacks so drainers/process cannot retain the session.
+            let stdoutDrainer = PipeDrainer(
+                handle: stdoutReadHandle,
+                capture: stdoutCapture,
+                readerLease: readerLease,
+                onEOF: { [weak self] in self?.recordSignal() }
+            )
+            let stderrDrainer = PipeDrainer(
+                handle: stderrReadHandle,
+                capture: stderrCapture,
+                readerLease: readerLease,
+                onEOF: { [weak self] in self?.recordSignal() }
+            )
+
+            lock.lock()
+            if finished {
+                lock.unlock()
+                return
+            }
+            self.drainers = [stdoutDrainer, stderrDrainer]
+            lock.unlock()
+
+            process.terminationHandler = { [weak self] proc in
+                self?.recordSignal(exitCode: proc.terminationStatus)
+            }
+
+            stdoutDrainer.start()
+            stderrDrainer.start()
+
+            // 3. Arm timeout deadline. If the session finished while setting up, cancel immediately.
+            let deadlineSeconds = self.timeoutSeconds
+            let timeout = Task { [weak self] in
+                try? await Task.sleep(for: .seconds(deadlineSeconds))
+                guard !Task.isCancelled else { return }
+                self?.handleTimeout()
+            }
+            lock.lock()
+            if finished {
+                lock.unlock()
+                timeout.cancel()
+                return
+            }
+            self.timeoutTask = timeout
+            lock.unlock()
+
+            if Task.isCancelled {
+                cancel()
+                return
+            }
+
+            // 4. Serialize launch against cancellation/timeout so a losing launch never spawns ssh.
+            let handlesToClose: [FileHandle]
+            do {
+                lock.lock()
+                if finished {
+                    lock.unlock()
+                    return
+                }
+                do {
+                    try process.run()
+                } catch {
+                    lock.unlock()
+                    finish(
+                        with: .failure(SSHCollectorError.processLaunchFailed(error.localizedDescription)),
+                        terminateProcess: false
+                    )
+                    return
+                }
+                launched = true
+                if !writeEndsClosed {
+                    writeEndsClosed = true
+                    handlesToClose = writeEnds
+                } else {
+                    handlesToClose = []
+                }
+                lock.unlock()
+            }
+
+            // Drop the parent's write ends so the drainers observe EOF after the child exits.
+            for handle in handlesToClose {
+                try? handle.close()
+            }
+        }
+
+        func cancel() {
+            finish(with: .failure(CancellationError()), terminateProcess: true)
+        }
+
+        private func handleTimeout() {
+            // Capture whatever has already been drained before stopping readers.
+            let result = CommandRunResult(
+                output: ProcessOutput(
+                    exitCode: -1,
+                    stdout: stdoutCapture.text(),
+                    stderr: stderrCapture.text()
+                ),
+                timedOut: true
+            )
+            finish(with: .success(result), terminateProcess: true)
+        }
+
+        private func recordSignal(exitCode: Int32? = nil) {
+            lock.lock()
+            if let exitCode {
+                self.exitCode = exitCode
+            }
+            remainingSignals -= 1
+            let isComplete = (remainingSignals == 0 && !finished)
+            let finalCode = self.exitCode
+            lock.unlock()
+
+            guard isComplete else { return }
+            // Only once exit + both pipe EOFs are observed is the command truly finished.
+            let result = CommandRunResult(
+                output: ProcessOutput(
+                    exitCode: finalCode,
+                    stdout: stdoutCapture.text(),
+                    stderr: stderrCapture.text()
+                ),
+                timedOut: false
+            )
+            finish(with: .success(result), terminateProcess: false)
+        }
+
+        /// Single shared cleanup and result-delivery path for normal exit, timeout,
+        /// cancellation, and launch failure. Only the first caller wins.
+        private func finish(with result: Result<CommandRunResult, Error>, terminateProcess: Bool) {
+            lock.lock()
+            guard !finished else {
+                lock.unlock()
+                return
+            }
+            finished = true
+
+            let cont = self.continuation
+            self.continuation = nil
+            if cont == nil {
+                self.pendingResult = result
+            }
+
+            let timeout = self.timeoutTask
+            self.timeoutTask = nil
+
+            let activeDrainers = self.drainers
+            self.drainers = []
+            let shouldTerminate = terminateProcess && self.launched
+
+            var handlesToClose: [FileHandle] = []
+            if !writeEndsClosed {
+                writeEndsClosed = true
+                handlesToClose.append(contentsOf: writeEnds)
+            }
+            // If drainers were never installed (e.g. cancelled before start), close the
+            // read ends directly here; otherwise each drainer closes its read end when
+            // its dispatch source cancels.
+            if activeDrainers.isEmpty {
+                handlesToClose.append(stdoutReadHandle)
+                handlesToClose.append(stderrReadHandle)
+            }
+            lock.unlock()
+
+            timeout?.cancel()
+            // Deliver the terminal result before stopping readers so any resulting EOF
+            // callback observes `finished == true` and cannot overwrite it.
+            cont?.resume(with: result)
+            for drainer in activeDrainers {
+                drainer.stop()
+            }
+            if shouldTerminate, process.isRunning {
+                process.terminate()
+            }
+            for handle in handlesToClose {
+                try? handle.close()
+            }
         }
     }
 
@@ -459,136 +566,18 @@ public struct SSHGPUCollector: GPUCollector {
         timeoutSeconds: Int,
         readerLease: SSHReaderLease
     ) async throws -> CommandRunResult {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: executablePath)
-        process.arguments = arguments
-
-        let stdoutPipe = Pipe()
-        let stderrPipe = Pipe()
-        process.standardOutput = stdoutPipe
-        process.standardError = stderrPipe
-        process.standardInput = FileHandle.nullDevice
-
-        let state = ProcessState()
-        let timeoutBox = TimeoutTaskBox()
-        let launchGate = LaunchGate()
-        let readerStop = ReaderStopBox()
-        let writeEnds = PipeWriteEnds([
-            stdoutPipe.fileHandleForWriting,
-            stderrPipe.fileHandleForWriting
-        ])
-        let stdoutCapture = CapturedStream(maxBytes: CollectedOutputBuffer.maxBytes)
-        let stderrCapture = CapturedStream(maxBytes: CollectedOutputBuffer.maxBytes)
-
+        let session = ProcessSession(
+            executablePath: executablePath,
+            arguments: arguments,
+            timeoutSeconds: timeoutSeconds,
+            readerLease: readerLease
+        )
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
-                state.setContinuation(continuation)
-
-                let gate = CompletionGate(signals: 3) { exitCode in
-                    // Only once exit + both pipe EOFs are observed is the command truly
-                    // finished. Until then the timeout must stay armed so a grandchild
-                    // holding the pipe write ends cannot hang the collection forever.
-                    timeoutBox.cancel()
-                    state.resumeOnce(with: .success(CommandRunResult(
-                        output: ProcessOutput(
-                            exitCode: exitCode,
-                            stdout: stdoutCapture.text(),
-                            stderr: stderrCapture.text()
-                        ),
-                        timedOut: false
-                    )))
-                }
-
-                let stdoutDrainer = PipeDrainer(
-                    handle: stdoutPipe.fileHandleForReading,
-                    capture: stdoutCapture,
-                    readerLease: readerLease,
-                    onEOF: { gate.signal() }
-                )
-                let stderrDrainer = PipeDrainer(
-                    handle: stderrPipe.fileHandleForReading,
-                    capture: stderrCapture,
-                    readerLease: readerLease,
-                    onEOF: { gate.signal() }
-                )
-                let stopReaders: @Sendable () -> Void = {
-                    stdoutDrainer.stop()
-                    stderrDrainer.stop()
-                }
-
-                let timeoutTask = Task {
-                    try? await Task.sleep(for: .seconds(timeoutSeconds))
-                    guard !Task.isCancelled else { return }
-                    // Record the timed-out output before stopping readers so a later EOF
-                    // cannot replace it with a completed run. Stopping the launch gate
-                    // also prevents a still-pending startup.
-                    launchGate.stop()
-                    // Capture whatever has already been drained. GPU telemetry is printed
-                    // first, so a hung supplemental query can still yield a usable snapshot.
-                    state.resumeOnce(with: .success(CommandRunResult(
-                        output: ProcessOutput(
-                            exitCode: -1,
-                            stdout: stdoutCapture.text(),
-                            stderr: stderrCapture.text()
-                        ),
-                        timedOut: true
-                    )))
-                    stopReaders()
-                    if process.isRunning {
-                        process.terminate()
-                    }
-                }
-                timeoutBox.set(timeoutTask)
-
-                process.terminationHandler = { proc in
-                    gate.signal(exitCode: proc.terminationStatus)
-                }
-
-                // Start before launch so a chatty child cannot fill a pipe before anyone reads it.
-                stdoutDrainer.start()
-                stderrDrainer.start()
-                readerStop.set(stopReaders)
-
-                // Cancellation may have been observed before this closure reached the
-                // launch point (including before the continuation was registered).
-                if Task.isCancelled {
-                    launchGate.stop()
-                    state.resumeOnce(with: .failure(CancellationError()))
-                    timeoutBox.cancel()
-                    stopReaders()
-                    writeEnds.close()
-                    return
-                }
-
-                do {
-                    let launched = try launchGate.launch {
-                        try process.run()
-                        // Drop the parent's write ends so the drainers observe EOF after the child exits.
-                        writeEnds.close()
-                    }
-                    if !launched {
-                        // Cancellation or timeout won the race and already recorded the
-                        // terminal result; only local resources need winding down.
-                        timeoutBox.cancel()
-                        stopReaders()
-                        writeEnds.close()
-                    }
-                } catch {
-                    timeoutBox.cancel()
-                    state.resumeOnce(with: .failure(SSHCollectorError.processLaunchFailed(error.localizedDescription)))
-                    stopReaders()
-                    writeEnds.close()
-                }
+                session.start(continuation: continuation)
             }
         } onCancel: {
-            let launched = launchGate.stop()
-            timeoutBox.cancel()
-            state.resumeOnce(with: .failure(CancellationError()))
-            readerStop.call()
-            if launched, process.isRunning {
-                process.terminate()
-            }
-            writeEnds.close()
+            session.cancel()
         }
     }
 }
