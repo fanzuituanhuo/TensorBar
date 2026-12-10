@@ -534,6 +534,7 @@ public final class GPUStore {
                 message: error.localizedDescription,
                 failedAt: Date()
             )
+            watchEngine.recordCollectionFailure(serverID: serverID)
         }
     }
 

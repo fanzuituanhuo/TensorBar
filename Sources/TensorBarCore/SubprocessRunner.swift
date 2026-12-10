@@ -117,6 +117,17 @@ enum SubprocessRunner {
             source.resume()
         }
 
+        func drainPending() {
+            queue.sync {
+                lock.lock()
+                let canDrain = !stopped && !handleClosed
+                lock.unlock()
+                if canDrain {
+                    drain()
+                }
+            }
+        }
+
         func stop() {
             lock.lock()
             stopped = true
@@ -338,7 +349,14 @@ enum SubprocessRunner {
         }
 
         private func handleTimeout() {
-            // Capture whatever has already been drained before stopping readers.
+            // Drain any bytes already sitting in the pipe before capturing output.
+            lock.lock()
+            let activeDrainers = drainers
+            lock.unlock()
+            for drainer in activeDrainers {
+                drainer.drainPending()
+            }
+
             let result = SubprocessRunResult(
                 output: SubprocessOutput(
                     exitCode: -1,
@@ -347,6 +365,13 @@ enum SubprocessRunner {
                 ),
                 timedOut: true
             )
+            if ProcessInfo.processInfo.environment["TENSORBAR_DEBUG_SUBPROCESS"] != nil {
+                lock.lock()
+                let launchedNow = launched
+                lock.unlock()
+                let msg = "TENSORBAR_TIMEOUT launched=\(launchedNow) stdoutBytes=\(result.output.stdout.utf8.count) stderrBytes=\(result.output.stderr.utf8.count)\n"
+                FileHandle.standardError.write(Data(msg.utf8))
+            }
             finish(with: .success(result), terminateProcess: true)
         }
 

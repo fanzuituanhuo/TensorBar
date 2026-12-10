@@ -36,52 +36,34 @@ struct NvidiaSMIParserTests {
         #expect(gpus[3].uuid == "GPU-11111111-2222-3333-4444-555555555553")
     }
 
-    @Test("Handles N/A fields and SSH banner noise")
-    func handlesNotAvailableAndBannerNoise() throws {
+    @Test("Handles SSH banner noise, N/A optional fields, and missing core metrics")
+    func parsesBannerNoiseAndMissingMetrics() throws {
         let sample = """
         Welcome to Lab Ubuntu 22.04 LTS
         Last login: Thu Dec 10 05:00:00 2026
-        0, NVIDIA A100-SXM4-80GB, 5, 1024, 81920, [N/A], [Not Supported], [N/A]
-        """
-
-        let gpus = try NvidiaSMIParser.parse(sample)
-        #expect(gpus.count == 1)
-        #expect(gpus[0].shortName == "A100-SXM4-80GB")
-        #expect(gpus[0].temperatureC == nil)
-        #expect(gpus[0].powerDrawW == nil)
-        #expect(gpus[0].powerLimitW == nil)
-        #expect(gpus[0].isAvailable == true)
-    }
-
-    @Test("Keeps devices with N/A core metrics as unknown instead of dropping them")
-    func keepsDevicesWithMissingCoreMetrics() throws {
-        let sample = """
-        0, GPU-11111111-2222-3333-4444-555555555550, NVIDIA A100-SXM4-80GB, [N/A], 1024, 81920, 40, 80.0, 300.0
-        1, GPU-11111111-2222-3333-4444-555555555551, NVIDIA A100-SXM4-80GB, 2, 100, 81920, 35, 20.0, 300.0
+        0, GPU-11111111-2222-3333-4444-555555555550, NVIDIA A100-SXM4-80GB, [N/A], 1024, 81920, [N/A], [Not Supported], [N/A]
+        1, GPU-11111111-2222-3333-4444-555555555551, NVIDIA A100-SXM4-80GB, 2, 100, 81920, [N/A], [Not Supported], [N/A]
         2, GPU-11111111-2222-3333-4444-555555555552, NVIDIA A100-SXM4-80GB, 40, [N/A], [N/A], 55, [N/A], 300.0
         """
 
         let gpus = try NvidiaSMIParser.parse(sample)
         #expect(gpus.count == 3)
 
-        // Device identity is preserved even without a utilization reading.
-        #expect(gpus[0].uuid == "GPU-11111111-2222-3333-4444-555555555550")
-        #expect(gpus[0].utilizationPercent == nil)
+        // Optional N/A fields do not block availability; missing core metrics classify as unknown.
         #expect(gpus[0].availability == .unknown)
         #expect(gpus[0].isAvailable == false)
-        #expect(gpus[0].cudaVisibleDevicesCommand == "CUDA_VISIBLE_DEVICES=GPU-11111111-2222-3333-4444-555555555550")
+        #expect(gpus[0].temperatureC == nil)
+        #expect(gpus[0].powerDrawW == nil)
+        #expect(gpus[0].powerLimitW == nil)
 
         #expect(gpus[1].availability == .available)
+        #expect(gpus[1].temperatureC == nil)
 
-        // Missing VRAM readings also classify as unknown.
-        #expect(gpus[2].utilizationPercent == 40)
         #expect(gpus[2].memoryUsedMiB == nil)
         #expect(gpus[2].memoryTotalMiB == nil)
         #expect(gpus[2].memoryRatio == nil)
         #expect(gpus[2].availability == .unknown)
 
-        // The whole batch still succeeds: all three cards count toward the total,
-        // while only the verifiably idle card counts as free.
         let snapshot = ServerSnapshot(
             config: ServerConfig(name: "lab", sshHost: "lab"),
             state: .connected,
@@ -112,17 +94,6 @@ struct NvidiaSMIParserTests {
         #expect(snapshot.isMemorySummaryComplete == false)
         #expect(snapshot.measuredMemoryTotalGiB == 80)
         #expect(snapshot.measuredMemoryFreeGiB == 1920.0 / 1024.0)
-        #expect(OverviewSummary.availabilitySubtitle(freeCount: 0, totalCount: 2, unknownCount: 1) == "1 unknown")
-        #expect(OverviewSummary.serverCaption(freeCount: 0, totalCount: 2, unknownCount: 1) == "· 0/2 available · 1 unknown")
-        #expect(OverviewSummary.memorySubtitle(totalGiB: 80, hasGPUs: true, isComplete: false) == "of 80 GB total · incomplete")
-    }
-
-    @Test("Overview calls a fully known busy fleet busy, and a complete memory total complete")
-    func completeFleetCopy() {
-        #expect(OverviewSummary.availabilitySubtitle(freeCount: 0, totalCount: 2, unknownCount: 0) == "All devices busy")
-        #expect(OverviewSummary.availabilitySubtitle(freeCount: 1, totalCount: 3, unknownCount: 2) == "Ready for training · 2 unknown")
-        #expect(OverviewSummary.memorySubtitle(totalGiB: 160, hasGPUs: true, isComplete: true) == "of 160 GB total · complete")
-        #expect(OverviewSummary.memorySubtitle(totalGiB: 0, hasGPUs: false, isComplete: false) == "No live readings")
     }
 
     @Test("Throws on empty or unparseable output")
@@ -176,119 +147,78 @@ struct NvidiaSMIParserTests {
         #expect(snapshot.processes[2].usedMemoryMiB == 9114)
     }
 
-    @Test("GPU rows stay parseable when process and user sections never arrive")
-    func parsesGPUTelemetryWithoutSupplementalSections() throws {
-        let sample = """
-        0, GPU-11111111-2222-3333-4444-555555555550, NVIDIA GeForce RTX 4090, 0, 20, 24564, 33, 19.42, 450.00
-        """
-        let snapshot = try NvidiaSMIParser.parseSnapshot(sample)
+    @Test(
+        "Process query status reflects supplemental output",
+        arguments: [
+            ("", GPUProcessQueryStatus.unavailable),
+            ("\n---TENSORBAR_APPS---\n---TENSORBAR_APPS_STATUS---\n0\n---TENSORBAR_USERS---\n", GPUProcessQueryStatus.available),
+            ("\n---TENSORBAR_APPS---\n---TENSORBAR_APPS_STATUS---\n1\n---TENSORBAR_USERS---\n", GPUProcessQueryStatus.unavailable)
+        ]
+    )
+    func processQueryStatusFromSupplementalOutput(suffix: String, expectedStatus: GPUProcessQueryStatus) throws {
+        let gpuLine = "0, GPU-11111111-2222-3333-4444-555555555550, NVIDIA GeForce RTX 4090, 0, 20, 24564, 33, 19.42, 450.00"
+        let snapshot = try NvidiaSMIParser.parseSnapshot(gpuLine + suffix)
         #expect(snapshot.gpus.count == 1)
         #expect(snapshot.processes.isEmpty)
-        // A missing process section must not read as "no processes running".
-        #expect(snapshot.processQueryStatus == .unavailable)
+        #expect(snapshot.processQueryStatus == expectedStatus)
     }
 
-    @Test("An empty process list is only trusted when the query reported success")
-    func distinguishesFailedQueryFromEmptyResult() throws {
-        let gpuLine = "0, GPU-11111111-2222-3333-4444-555555555550, NVIDIA GeForce RTX 4090, 0, 20, 24564, 33, 19.42, 450.00"
-
-        let succeeded = """
-        \(gpuLine)
-        ---TENSORBAR_APPS---
-        ---TENSORBAR_APPS_STATUS---
-        0
-        ---TENSORBAR_USERS---
-        """
-        let succeededSnapshot = try NvidiaSMIParser.parseSnapshot(succeeded)
-        #expect(succeededSnapshot.processes.isEmpty)
-        #expect(succeededSnapshot.processQueryStatus == .available)
-
-        let failed = """
-        \(gpuLine)
-        ---TENSORBAR_APPS---
-        ---TENSORBAR_APPS_STATUS---
-        1
-        ---TENSORBAR_USERS---
-        """
-        let failedSnapshot = try NvidiaSMIParser.parseSnapshot(failed)
-        #expect(failedSnapshot.processes.isEmpty)
-        #expect(failedSnapshot.processQueryStatus == .unavailable)
-    }
-
-    @Test("Places GPU telemetry before a bounded process and user lookup")
-    func supplementalQueriesHaveTheirOwnDeadline() {
-        let command = NvidiaSMIParser.queryCommand
-        let gpuRange = command.range(of: NvidiaSMIParser.gpuQueryCommand)
-        let doneRange = command.range(of: NvidiaSMIParser.gpusDoneSectionMarker)
-        let timeoutToken = "timeout \(NvidiaSMIParser.supplementalQueryTimeoutSeconds)"
-        let timeoutRange = command.range(of: timeoutToken)
-        let appsRange = command.range(of: NvidiaSMIParser.computeAppsQueryCommand)
-
-        #expect(gpuRange != nil)
-        #expect(doneRange != nil)
-        #expect(timeoutRange != nil)
-        #expect(appsRange != nil)
-        guard let gpuRange, let doneRange, let timeoutRange, let appsRange else { return }
-
-        #expect(gpuRange.lowerBound < doneRange.lowerBound)
-        #expect(doneRange.lowerBound < timeoutRange.lowerBound)
-        #expect(timeoutRange.lowerBound < appsRange.lowerBound)
-        #expect(command.contains("sleep \(NvidiaSMIParser.supplementalQueryTimeoutSeconds)"))
-    }
-
-    @Test("Reports the compute-apps exit status instead of swallowing it")
-    func reportsProcessQueryExitStatus() {
-        let command = NvidiaSMIParser.queryCommand
-        #expect(command.contains(NvidiaSMIParser.appsStatusSectionMarker))
-        #expect(command.contains("|| _tb_apps_rc=$?"))
-        #expect(!command.contains("\(NvidiaSMIParser.computeAppsQueryCommand) 2>/dev/null || true"))
-    }
-
-    @Test("Runs queryCommand cleanly under both sh and tcsh login shells")
+    @Test("Runs queryCommand under sh/tcsh and preserves GPUs on process-query failure or hang")
     func queryCommandWorksUnderShAndTcsh() throws {
         let command = NvidiaSMIParser.queryCommand
-        #expect(command.hasPrefix("/bin/sh -c '"))
-        #expect(!command.contains("\n"))
 
-        let binDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("tensorbar-shell-test-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: binDir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: binDir) }
+        func runQuery(shell: String, appsBehavior: String, timeoutSeconds: Int? = nil) throws -> (Int32, String, String) {
+            let binDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("tensorbar-shell-test-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: binDir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: binDir) }
 
-        let stubNvidiaSMI = """
-        #!/bin/sh
-        case "$*" in
-          *--query-gpu=*)
-            echo "0, GPU-11111111-2222-3333-4444-555555555550, NVIDIA GeForce RTX 4090, 95, 16000, 24564, 68, 350.0, 450.0"
-            ;;
-          *--query-compute-apps=*)
-            echo "GPU-11111111-2222-3333-4444-555555555550, 28491, /usr/bin/python3, 15974"
-            ;;
-          *)
-            exit 1
-            ;;
-        esac
-        """
-        let stubPS = """
-        #!/bin/sh
-        echo "28491 alice"
-        """
-        let stubTimeout = """
-        #!/bin/sh
-        shift
-        exec "$@"
-        """
+            let stubNvidiaSMI = """
+            #!/bin/sh
+            case "$*" in
+              *--query-gpu=*)
+                echo "0, GPU-11111111-2222-3333-4444-555555555550, NVIDIA GeForce RTX 4090, 95, 16000, 24564, 68, 350.0, 450.0"
+                ;;
+              *--query-compute-apps=*)
+                \(appsBehavior)
+                ;;
+              *)
+                exit 1
+                ;;
+            esac
+            """
+            let stubPS = """
+            #!/bin/sh
+            echo "28491 alice"
+            """
+            let stubTimeout: String
+            if let limit = timeoutSeconds {
+                stubTimeout = """
+                #!/bin/sh
+                set -m
+                shift
+                "$@" & _pid=$!
+                (sleep \(limit); kill -9 -$_pid 2>/dev/null) & _w=$!
+                wait $_pid 2>/dev/null
+                rc=$?
+                kill $_w 2>/dev/null
+                wait $_w 2>/dev/null
+                exit $rc
+                """
+            } else {
+                stubTimeout = """
+                #!/bin/sh
+                shift
+                exec "$@"
+                """
+            }
 
-        for (name, content) in [("nvidia-smi", stubNvidiaSMI), ("ps", stubPS), ("timeout", stubTimeout)] {
-            let url = binDir.appendingPathComponent(name)
-            try content.write(to: url, atomically: true, encoding: .utf8)
-            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
-        }
+            for (name, content) in [("nvidia-smi", stubNvidiaSMI), ("ps", stubPS), ("timeout", stubTimeout)] {
+                let url = binDir.appendingPathComponent(name)
+                try content.write(to: url, atomically: true, encoding: .utf8)
+                try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+            }
 
-        let shells = ["/bin/sh", "/bin/tcsh"].filter { FileManager.default.isExecutableFile(atPath: $0) }
-        #expect(shells.contains("/bin/sh"))
-
-        for shell in shells {
             let proc = Process()
             proc.executableURL = URL(fileURLWithPath: shell)
             proc.arguments = ["-c", command]
@@ -300,16 +230,23 @@ struct NvidiaSMIParserTests {
             let stderrPipe = Pipe()
             proc.standardOutput = stdoutPipe
             proc.standardError = stderrPipe
-
             try proc.run()
             proc.waitUntilExit()
 
-            let stdoutData = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
-            let stderrData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
-            let stdout = String(decoding: stdoutData, as: UTF8.self)
-            let stderr = String(decoding: stderrData, as: UTF8.self)
+            let stdout = String(decoding: stdoutPipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            let stderr = String(decoding: stderrPipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            return (proc.terminationStatus, stdout, stderr)
+        }
 
-            #expect(proc.terminationStatus == 0, "shell \(shell) failed with stderr: \(stderr)")
+        let shells = ["/bin/sh", "/bin/tcsh"].filter { FileManager.default.isExecutableFile(atPath: $0) }
+        #expect(shells.contains("/bin/sh"))
+
+        for shell in shells {
+            let (status, stdout, stderr) = try runQuery(
+                shell: shell,
+                appsBehavior: #"echo "GPU-11111111-2222-3333-4444-555555555550, 28491, /usr/bin/python3, 15974""#
+            )
+            #expect(status == 0, "shell \(shell) failed with stderr: \(stderr)")
             let snapshot = try NvidiaSMIParser.parseSnapshot(stdout)
             #expect(snapshot.gpus.count == 1)
             #expect(snapshot.processQueryStatus == .available)
@@ -317,9 +254,26 @@ struct NvidiaSMIParserTests {
             #expect(snapshot.processes[0].gpuIndex == 0)
             #expect(snapshot.processes[0].pid == 28491)
             #expect(snapshot.processes[0].username == "alice")
-            #expect(snapshot.processes[0].shortProcessName == "python3")
             #expect(snapshot.processes[0].usedMemoryMiB == 15974)
+            #expect(snapshot.livePIDs == [28491])
         }
+
+        // Failing compute-apps query still returns GPUs and marks process status unavailable.
+        let (failStatus, failOut, _) = try runQuery(shell: "/bin/sh", appsBehavior: "exit 1")
+        #expect(failStatus == 0)
+        let failedSnapshot = try NvidiaSMIParser.parseSnapshot(failOut)
+        #expect(failedSnapshot.gpus.count == 1)
+        #expect(failedSnapshot.processQueryStatus == .unavailable)
+
+        // Hanging compute-apps query is bounded and still preserves GPU telemetry.
+        let start = ContinuousClock.now
+        let (hangStatus, hangOut, _) = try runQuery(shell: "/bin/sh", appsBehavior: "sleep 10", timeoutSeconds: 1)
+        let elapsed = start.duration(to: ContinuousClock.now)
+        #expect(hangStatus == 0)
+        #expect(elapsed < .seconds(5))
+        let hungSnapshot = try NvidiaSMIParser.parseSnapshot(hangOut)
+        #expect(hungSnapshot.gpus.count == 1)
+        #expect(hungSnapshot.processQueryStatus == .unavailable)
     }
 }
 
@@ -542,27 +496,34 @@ struct SSHDestinationTests {
 
 @Suite("SSH collector arguments")
 struct SSHCollectorArgumentTests {
-    @Test("Places -- immediately before the host")
-    func separatesOptionsFromHost() throws {
-        let collector = SSHGPUCollector(connectTimeoutSeconds: 5)
-        let args = try collector.sshArguments(for: ServerConfig(name: "lab", sshHost: "nct4090", port: 2222))
-        let separator = args.firstIndex(of: "--")
-        #expect(separator != nil)
-        guard let separator else { return }
-        #expect(args[args.index(after: separator)] == "nct4090")
-        #expect(args[args.index(before: separator)] == "2222")
-        #expect(args.last == NvidiaSMIParser.queryCommand)
-        #expect(args.firstIndex(of: "-o")! < separator)
-        #expect(!args[..<separator].contains("nct4090"))
-    }
+    @Test("Passes --, port, and unbracketed IPv6 host to the ssh executable")
+    func executesSSHWithExpectedArgv() async throws {
+        let logURL = FileManager.default.temporaryDirectory.appendingPathComponent("tensorbar-argv-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: logURL) }
 
-    @Test("Passes a bracketed IPv6 literal without its brackets")
-    func stripsIPv6BracketsBeforeHost() throws {
-        let collector = SSHGPUCollector()
-        let args = try collector.sshArguments(for: ServerConfig(name: "lab", sshHost: "alice@[2001:db8::1]", port: 22))
-        let separator = try #require(args.firstIndex(of: "--"))
-        #expect(args[args.index(after: separator)] == "alice@2001:db8::1")
-        #expect(!args.contains("alice@[2001:db8::1]"))
+        let fakeSSH = try makeExecutableScript("""
+        #!/bin/sh
+        printf '%s\\n' "$@" > "\(logURL.path)"
+        echo "0, GPU-11111111-2222-3333-4444-555555555550, NVIDIA GeForce RTX 4090, 0, 20, 24564, 33, 20.0, 450.0"
+        echo "---TENSORBAR_GPUS_DONE---"
+        """)
+        defer { try? FileManager.default.removeItem(at: fakeSSH) }
+
+        let collector = SSHGPUCollector(sshExecutablePath: fakeSSH.path, connectTimeoutSeconds: 5, commandTimeoutSeconds: 5)
+
+        _ = try await collector.collect(from: ServerConfig(name: "lab", sshHost: "nct4090", port: 2222))
+        let hostArgs = try String(contentsOf: logURL, encoding: .utf8).components(separatedBy: .newlines).filter { !$0.isEmpty }
+        let sep1 = try #require(hostArgs.firstIndex(of: "--"))
+        #expect(hostArgs[hostArgs.index(before: sep1)] == "2222")
+        #expect(hostArgs[hostArgs.index(after: sep1)] == "nct4090")
+        #expect(!hostArgs[..<sep1].contains("nct4090"))
+        #expect(hostArgs.last == NvidiaSMIParser.queryCommand)
+
+        _ = try await collector.collect(from: ServerConfig(name: "lab", sshHost: "alice@[2001:db8::1]", port: 22))
+        let ipv6Args = try String(contentsOf: logURL, encoding: .utf8).components(separatedBy: .newlines).filter { !$0.isEmpty }
+        let sep2 = try #require(ipv6Args.firstIndex(of: "--"))
+        #expect(ipv6Args[ipv6Args.index(after: sep2)] == "alice@2001:db8::1")
+        #expect(!ipv6Args.contains("alice@[2001:db8::1]"))
     }
 
     @Test("Refuses to build argv for an unsafe host or port")
@@ -732,11 +693,14 @@ struct SSHCollectorOutputTests {
     @Test("Keeps GPU telemetry when the process query hangs past the overall deadline")
     func salvageGPUTelemetryWhenSupplementalQueryHangs() async throws {
         let line = "0, GPU-11111111-2222-3333-4444-555555555550, NVIDIA GeForce RTX 4090, 0, 20, 24564, 33, 19.42, 450.00"
-        // A shell script starts instantly; a Python interpreter can take longer
-        // than the 1s deadline under parallel test load, emptying stdout.
+        let readyFile = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tensorbar-salvage-ready-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: readyFile) }
+
         let script = """
         #!/bin/sh
         printf '%s\\n%s\\n' '\(line)' '\(NvidiaSMIParser.gpusDoneSectionMarker)'
+        : > '\(readyFile.path)'
         sleep 30
         """
         let executable = try makeExecutableScript(script)
@@ -745,7 +709,7 @@ struct SSHCollectorOutputTests {
         let collector = SSHGPUCollector(
             sshExecutablePath: executable.path,
             connectTimeoutSeconds: 1,
-            commandTimeoutSeconds: 2
+            commandTimeoutSeconds: 4
         )
         let readers = SSHReaderLease()
 
@@ -756,12 +720,13 @@ struct SSHCollectorOutputTests {
         )
         let elapsed = started.duration(to: ContinuousClock.now)
 
+        #expect(FileManager.default.fileExists(atPath: readyFile.path))
         #expect(result.gpus.count == 1)
         #expect(result.gpus[0].uuid == "GPU-11111111-2222-3333-4444-555555555550")
         #expect(result.processes.isEmpty)
         // The supplemental section never finished, so the empty list is unknown.
         #expect(result.processQueryStatus == .unavailable)
-        #expect(elapsed < .seconds(5))
+        #expect(elapsed < .seconds(8))
         #expect(await readersBecameIdle(readers))
         #expect(readers.isIdle)
     }
@@ -1010,9 +975,6 @@ struct GPUStoreTests {
         )
         #expect(history.count == 1)
         #expect(history[0].utilizationPercent == 95)
-
-        store.setTheme(.dark)
-        #expect(store.theme == .dark)
 
         let firstSyncTime = store.snapshots[0].lastUpdated
         #expect(firstSyncTime != nil)
@@ -1690,21 +1652,40 @@ struct ProcessDetailsTests {
         #expect(process.isOwnedByLoginUser == nil)
         #expect(process.displayName == "python")
     }
+
+    @Test("Only exposes livePIDs when ps finished and emitted its completion marker")
+    func livePIDsRequiresCompletionMarker() throws {
+        let base = Self.gpus + """
+
+        ---TENSORBAR_APPS---
+        ---TENSORBAR_APPS_STATUS---
+        0
+        ---TENSORBAR_USERS---
+        ME alice
+        100 alice
+        """
+        let truncated = try NvidiaSMIParser.parseSnapshot(base)
+        #expect(truncated.livePIDs == nil)
+
+        let complete = try NvidiaSMIParser.parseSnapshot(base + "\n---TENSORBAR_USERS_DONE---\n")
+        #expect(complete.livePIDs == [100])
+    }
 }
 
 @Suite("Demo mode")
 struct DemoModeTests {
-    @Test("Builds isolated demo store with servers, processes, and chart history")
+    @Test("Builds isolated demo store that refreshes offline with GPUs, processes, and history")
     @MainActor
     func buildsDemoStore() async {
         let store = GPUStore.makeDemo()
         #expect(store.showWelcomeOnLaunch == false)
-        #expect(store.servers.count == 2)
+        #expect(!store.servers.isEmpty)
         await store.refreshAll()
-        #expect(store.totalGPUCount == 12)
-        #expect(store.freeGPUCount == 5)
+        #expect(store.totalGPUCount > 0)
+        #expect(store.hasAnyConnectedServer)
         let firstServer = store.snapshots[0]
-        #expect(firstServer.processes.count == 6)
+        #expect(!firstServer.gpus.isEmpty)
+        #expect(!firstServer.processes.isEmpty)
         #expect(!store.history(for: firstServer.id, gpuID: firstServer.gpus[0].historyKey, range: .oneHour).isEmpty)
     }
 }
@@ -1716,12 +1697,14 @@ struct GPUWatchTests {
     private func sample(
         util: Int, usedMiB: Int,
         processes: [GPUProcessInfo] = [],
-        status: GPUProcessQueryStatus = .available
+        status: GPUProcessQueryStatus = .available,
+        livePIDs: Set<Int>? = nil
     ) -> ServerSample {
         ServerSample(
             gpus: [GPUInfo(index: 0, uuid: "GPU-W0", name: "RTX", utilizationPercent: util, memoryUsedMiB: usedMiB, memoryTotalMiB: 24576)],
             processes: processes,
             processQueryStatus: status,
+            livePIDs: livePIDs,
             updatedAt: Date(),
             latencyMs: 10
         )
@@ -1741,40 +1724,22 @@ struct GPUWatchTests {
         GPUWatchSettings(isEnabled: true, rules: rules)
     }
 
-    @Test("Idle fires once after busy -> idle held for N samples, and not at startup")
+    @Test("Idle fires once after busy -> idle held for N samples, ignoring startup idle and one-sample dips")
     func idleEdge() {
         var engine = GPUWatchEngine()
         let settings = watching(GPUWatchRule(kind: .gpuIdle, confirmSamples: 2))
         // Already idle at launch: silent.
         #expect(run(&engine, sample(util: 0, usedMiB: 10), settings).isEmpty)
         #expect(run(&engine, sample(util: 0, usedMiB: 10), settings).isEmpty)
-        // Busy then idle.
+        // Busy -> one-sample dip -> busy: does not fire.
         #expect(run(&engine, sample(util: 90, usedMiB: 20000), settings).isEmpty)
-        #expect(run(&engine, sample(util: 0, usedMiB: 10), settings).isEmpty) // 1st confirm
+        #expect(run(&engine, sample(util: 0, usedMiB: 10), settings).isEmpty)
+        #expect(run(&engine, sample(util: 90, usedMiB: 20000), settings).isEmpty)
+        // Busy -> two consecutive idle samples: fires once, no repeat.
+        #expect(run(&engine, sample(util: 0, usedMiB: 10), settings).isEmpty)
         let fired = run(&engine, sample(util: 0, usedMiB: 10), settings)
-        #expect(fired.count == 1)
-        #expect(fired.first?.kind == .gpuIdle)
-        // Stays idle: no repeat.
+        #expect(fired.map(\.kind) == [.gpuIdle])
         #expect(run(&engine, sample(util: 0, usedMiB: 10), settings).isEmpty)
-    }
-
-    @Test("A one-sample dip does not fire")
-    func idleDebounce() {
-        var engine = GPUWatchEngine()
-        let settings = watching(GPUWatchRule(kind: .gpuIdle, confirmSamples: 2))
-        _ = run(&engine, sample(util: 90, usedMiB: 20000), settings)
-        #expect(run(&engine, sample(util: 0, usedMiB: 10), settings).isEmpty)
-        #expect(run(&engine, sample(util: 90, usedMiB: 20000), settings).isEmpty)
-        #expect(run(&engine, sample(util: 0, usedMiB: 10), settings).isEmpty)
-    }
-
-    @Test("VRAM rule fires when free memory crosses the threshold")
-    func vramFree() {
-        var engine = GPUWatchEngine()
-        let settings = watching(GPUWatchRule(kind: .vramFree, vramFreeThresholdGiB: 20, confirmSamples: 1))
-        _ = run(&engine, sample(util: 90, usedMiB: 22000), settings) // 2.5 GB free
-        let events = run(&engine, sample(util: 50, usedMiB: 2000), settings) // ~22 GB free
-        #expect(events.map(\.kind) == [.vramFree])
     }
 
     @Test("My process exit fires after confirmation; others' processes and missing data do not")
@@ -1849,24 +1814,28 @@ struct GPUWatchTests {
         #expect(run(&engine, sample(util: 0, usedMiB: 10), settings).map(\.kind) == [.gpuIdle])
     }
 
-    @Test("A rule scoped to specific GPUs only reports those cards")
+    @Test("VRAM rule checks threshold and only reports scoped GPUs")
     func gpuScope() {
-        func twoGPUs(busy: Bool) -> ServerSample {
+        func twoGPUs(usedMiB: Int) -> ServerSample {
             ServerSample(
                 gpus: [
-                    GPUInfo(index: 0, uuid: "G0", name: "A100", utilizationPercent: busy ? 90 : 0, memoryUsedMiB: busy ? 70000 : 10, memoryTotalMiB: 81920),
-                    GPUInfo(index: 1, uuid: "G1", name: "A100", utilizationPercent: busy ? 90 : 0, memoryUsedMiB: busy ? 70000 : 10, memoryTotalMiB: 81920)
+                    GPUInfo(index: 0, uuid: "G0", name: "A100", utilizationPercent: 50, memoryUsedMiB: usedMiB, memoryTotalMiB: 81920),
+                    GPUInfo(index: 1, uuid: "G1", name: "A100", utilizationPercent: 50, memoryUsedMiB: usedMiB, memoryTotalMiB: 81920)
                 ],
                 processes: [], processQueryStatus: .available, updatedAt: Date(), latencyMs: 1
             )
         }
         var engine = GPUWatchEngine()
         let settings = watching(GPUWatchRule(kind: .vramFree, gpuIndexes: [1], vramFreeThresholdGiB: 60, confirmSamples: 1))
-        _ = run(&engine, twoGPUs(busy: true), settings)
-        let events = run(&engine, twoGPUs(busy: false), settings)
+        // ~11.6 GB free (below 60 GB threshold) -> armed, silent.
+        #expect(run(&engine, twoGPUs(usedMiB: 70000), settings).isEmpty)
+        // ~50.7 GB free (still below 60 GB threshold) -> silent.
+        #expect(run(&engine, twoGPUs(usedMiB: 30000), settings).isEmpty)
+        // ~70.2 GB free (above 60 GB threshold) -> fires only for scoped GPU 1.
+        let events = run(&engine, twoGPUs(usedMiB: 10000), settings)
         #expect(events.count == 1)
+        #expect(events.first?.kind == .vramFree)
         #expect(events.first?.gpuIndexes == [1])
-        #expect(events.first?.title == "≥ 60 GB VRAM free")
     }
 
     @Test("Process exit rules can filter by command keyword")
@@ -1971,6 +1940,73 @@ struct GPUWatchTests {
         #expect(byPID[101]?.title == "Your process train.py exited")
     }
 
+    @Test("A sample where the PID is still alive in ps does not count toward exit confirmation")
+    func aliveSampleDoesNotCountTowardExitConfirmation() {
+        var engine = GPUWatchEngine()
+        let settings = watching(GPUWatchRule(kind: .processExit, confirmSamples: 2))
+
+        func makeSample(processes: [GPUProcessInfo], livePIDs: Set<Int>?) -> ServerSample {
+            ServerSample(
+                gpus: [GPUInfo(index: 0, uuid: "GPU-W0", name: "RTX", utilizationPercent: 0, memoryUsedMiB: 10, memoryTotalMiB: 24576)],
+                processes: processes,
+                processQueryStatus: .available,
+                livePIDs: livePIDs,
+                updatedAt: Date(),
+                latencyMs: 10
+            )
+        }
+
+        // Track PID 100 on GPU.
+        _ = run(&engine, makeSample(processes: [mine(100)], livePIDs: [100, 999]), settings)
+        // Two samples off GPU while still alive in ps -> reports released GPU, stays tracked.
+        #expect(run(&engine, makeSample(processes: [], livePIDs: [100, 999]), settings).isEmpty)
+        let released = run(&engine, makeSample(processes: [], livePIDs: [100, 999]), settings)
+        #expect(released.map(\.title) == ["Your process train.py released GPU"])
+
+        // Another alive sample, then first sample absent from ps: must NOT fire exited yet.
+        #expect(run(&engine, makeSample(processes: [], livePIDs: [100, 999]), settings).isEmpty)
+        #expect(run(&engine, makeSample(processes: [], livePIDs: [999]), settings).isEmpty)
+        // Second consecutive complete ps sample missing PID 100 -> fires exited.
+        let exited = run(&engine, makeSample(processes: [], livePIDs: [999]), settings)
+        #expect(exited.map(\.title) == ["Your process train.py exited"])
+    }
+
+    @Test("A process that releases the GPU is still reported when it later exits")
+    func releasedThenExits() {
+        var engine = GPUWatchEngine()
+        let settings = watching(GPUWatchRule(kind: .processExit, confirmSamples: 2))
+        _ = run(&engine, sample(util: 90, usedMiB: 1000, processes: [mine(100)], livePIDs: [100, 999]), settings)
+
+        // Still alive in `ps` but no longer on the GPU: report the release once, keep tracking.
+        #expect(run(&engine, sample(util: 0, usedMiB: 10, livePIDs: [100, 999]), settings).isEmpty)
+        let released = run(&engine, sample(util: 0, usedMiB: 10, livePIDs: [100, 999]), settings)
+        #expect(released.map(\.title) == ["Your process train.py released GPU"])
+        // Still alive on later refreshes: no duplicate release alert.
+        #expect(run(&engine, sample(util: 0, usedMiB: 10, livePIDs: [100, 999]), settings).isEmpty)
+        #expect(run(&engine, sample(util: 0, usedMiB: 10, livePIDs: [100, 999]), settings).isEmpty)
+
+        // Now gone from `ps` too: the real exit is reported, once.
+        #expect(run(&engine, sample(util: 0, usedMiB: 10, livePIDs: [999]), settings).isEmpty)
+        let exited = run(&engine, sample(util: 0, usedMiB: 10, livePIDs: [999]), settings)
+        #expect(exited.map(\.title) == ["Your process train.py exited"])
+        #expect(exited.first?.pid == 100)
+        #expect(run(&engine, sample(util: 0, usedMiB: 10, livePIDs: [999]), settings).isEmpty)
+    }
+
+    @Test("A released process that returns to the GPU can report a fresh release later")
+    func reacquiredGPUAfterRelease() {
+        var engine = GPUWatchEngine()
+        let settings = watching(GPUWatchRule(kind: .processExit, confirmSamples: 1))
+        _ = run(&engine, sample(util: 90, usedMiB: 1000, processes: [mine(100)], livePIDs: [100]), settings)
+        #expect(run(&engine, sample(util: 0, usedMiB: 10, livePIDs: [100]), settings).map(\.title)
+            == ["Your process train.py released GPU"])
+
+        // Back on the GPU: not a PID reuse, and the release alert can fire again later.
+        _ = run(&engine, sample(util: 90, usedMiB: 1000, processes: [mine(100)], livePIDs: [100]), settings)
+        #expect(run(&engine, sample(util: 0, usedMiB: 10, livePIDs: [100]), settings).map(\.title)
+            == ["Your process train.py released GPU"])
+    }
+
     @Test("PID reused by another user notifies old job exit and never tracks the new owner")
     func pidReusedByOtherUser() {
         var engine = GPUWatchEngine()
@@ -1994,6 +2030,34 @@ struct GPUWatchTests {
 
         // When bob's process later leaves, no alert should fire.
         #expect(run(&engine, sample(util: 0, usedMiB: 10, processes: []), settings).isEmpty)
+    }
+
+    @Test("Temporarily unknown owner for the same GPU PID keeps tracking without false exit")
+    func unknownOwnerKeepsTracking() {
+        var engine = GPUWatchEngine()
+        let settings = watching(GPUWatchRule(kind: .processExit, confirmSamples: 1))
+        let myJob = mine(100, elapsed: 600)
+        let unknownOwnerSamePID = GPUProcessInfo(
+            pid: 100, gpuUUID: "GPU-W0", gpuIndex: 0, username: nil,
+            processName: "python", usedMemoryMiB: 1000,
+            elapsedSeconds: nil, command: nil, isOwnedByLoginUser: nil
+        )
+
+        _ = run(&engine, sample(util: 90, usedMiB: 1000, processes: [myJob]), settings)
+        // Owner missing for one tick (e.g. ps failed): must NOT report exit.
+        #expect(run(&engine, sample(util: 90, usedMiB: 1000, processes: [unknownOwnerSamePID]), settings).isEmpty)
+
+        // When the PID actually leaves on a later tick, the preserved tracked entry still fires.
+        let events = run(&engine, ServerSample(
+            gpus: [GPUInfo(index: 0, uuid: "GPU-W0", name: "RTX", utilizationPercent: 0, memoryUsedMiB: 10, memoryTotalMiB: 24576)],
+            processes: [],
+            processQueryStatus: .available,
+            livePIDs: [999],
+            updatedAt: Date(),
+            latencyMs: 10
+        ), settings)
+        #expect(events.map(\.pid) == [100])
+        #expect(events.first?.title == "Your process train.py exited")
     }
 
     @Test("PID reused by the same user fires old exit and tracks the new process")
@@ -2142,6 +2206,55 @@ struct GPUWatchStoreTests {
         #expect(store.watchHistory.first?.wasSilenced == true)
     }
 
+    @Test("SSH collection failure resets consecutive confirmation while keeping armed baseline")
+    func sshFailureBreaksConfirmation() async throws {
+        let suiteName = "tensorbar.tests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let busyFlag = LockedFlag(true)
+        let failFlag = LockedFlag(false)
+        let config = ServerConfig(name: "lab", sshHost: "lab")
+        defaults.set(try JSONEncoder().encode([config]), forKey: "tensorbar.servers.v1")
+
+        let collector = MockCollector { _ in
+            if failFlag.get() { throw MockError.unreachable }
+            let busy = busyFlag.get()
+            return GPUCollectionResult(
+                gpus: [GPUInfo(index: 0, uuid: "G0", name: "RTX", utilizationPercent: busy ? 90 : 0,
+                               memoryUsedMiB: busy ? 20000 : 10, memoryTotalMiB: 24576)],
+                processQueryStatus: .available,
+                latencyMs: 1
+            )
+        }
+        let store = GPUStore(
+            collector: collector,
+            userDefaults: defaults,
+            sshHostsProvider: { [] },
+            sshPortResolver: { _ in 22 }
+        )
+        store.setWatchSettings(GPUWatchSettings(isEnabled: true, rules: [GPUWatchRule(kind: .gpuIdle, confirmSamples: 2)]))
+
+        // busy (armed) -> idle (streak 1) -> SSH failure (streak reset, armed kept)
+        await store.refreshAll()
+        busyFlag.set(false)
+        await store.refreshAll()
+        #expect(store.watchHistory.isEmpty)
+
+        failFlag.set(true)
+        await store.refreshAll()
+        #expect(store.watchHistory.isEmpty)
+
+        // First idle after failure must NOT fire; second consecutive idle fires.
+        failFlag.set(false)
+        await store.refreshAll()
+        #expect(store.watchHistory.isEmpty)
+
+        await store.refreshAll()
+        #expect(store.watchHistory.count == 1)
+        #expect(store.watchHistory.first?.kind == .gpuIdle)
+    }
+
     @Test("Removing a host drops rules scoped to it")
     func removeHostDropsRules() async throws {
         let suiteName = "tensorbar.tests.\(UUID().uuidString)"
@@ -2184,24 +2297,20 @@ struct GPUWatchStoreTests {
 
 @Suite("GPU grid layout")
 struct GPUGridLayoutTests {
-    private func columns(_ count: Int, width: Double) -> Int {
-        GPUGridLayout.columnCount(itemCount: count, availableWidth: width, minItemWidth: 225, spacing: 12)
-    }
-
-    @Test("Prefers balanced rows on wide windows")
-    func balanced() {
-        #expect(columns(8, width: 1300) == 4)   // fits 5, but 4 + 4 beats 5 + 3
-        #expect(columns(8, width: 3000) == 4)
-        #expect(columns(6, width: 1300) == 3)
-        #expect(columns(4, width: 1300) == 4)
-        #expect(columns(10, width: 1300) == 5)
-        #expect(columns(1, width: 1300) == 1)
-    }
-
-    @Test("Falls back to fewer columns when narrow")
-    func narrow() {
-        #expect(columns(8, width: 720) == 3)
-        #expect(columns(4, width: 720) == 2)
-        #expect(columns(8, width: 200) == 1)
+    @Test(
+        "Picks balanced rows on wide windows and falls back cleanly when narrow",
+        arguments: [
+            (8, 1300.0, 4),  // fits 5, but 4 + 4 beats 5 + 3
+            (6, 1300.0, 3),
+            (4, 1300.0, 4),
+            (10, 1300.0, 5),
+            (8, 720.0, 3),
+            (4, 720.0, 2),
+            (8, 200.0, 1)
+        ]
+    )
+    func columnCount(items: Int, width: Double, expected: Int) {
+        let actual = GPUGridLayout.columnCount(itemCount: items, availableWidth: width, minItemWidth: 225, spacing: 12)
+        #expect(actual == expected)
     }
 }

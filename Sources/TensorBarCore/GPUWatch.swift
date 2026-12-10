@@ -330,7 +330,11 @@ public struct GPUWatchEngine: Sendable {
         var process: GPUProcessInfo
         var gpuIndexes: Set<Int>
         var estimatedStartTime: TimeInterval?
-        var misses = 0
+        var gpuMisses = 0
+        var exitMisses = 0
+        /// A "released GPU" alert was already sent; the process is still tracked so
+        /// its eventual exit can be reported too.
+        var didReportRelease = false
     }
 
     /// rule -> server -> GPU history key
@@ -344,6 +348,26 @@ public struct GPUWatchEngine: Sendable {
     public mutating func reset(serverID: UUID) {
         for key in edges.keys { edges[key]?[serverID] = nil }
         for key in tracked.keys { tracked[key]?[serverID] = nil }
+    }
+
+    /// Breaks consecutive confirmation streaks after a failed SSH refresh while
+    /// preserving armed/tracked baselines so recovery resumes cleanly.
+    public mutating func recordCollectionFailure(serverID: UUID) {
+        for ruleID in edges.keys {
+            guard var serverEdges = edges[ruleID]?[serverID] else { continue }
+            for gpuKey in serverEdges.keys {
+                serverEdges[gpuKey]?.resetStreak()
+            }
+            edges[ruleID]?[serverID] = serverEdges
+        }
+        for ruleID in tracked.keys {
+            guard var serverTracked = tracked[ruleID]?[serverID] else { continue }
+            for pid in serverTracked.keys {
+                serverTracked[pid]?.gpuMisses = 0
+                serverTracked[pid]?.exitMisses = 0
+            }
+            tracked[ruleID]?[serverID] = serverTracked
+        }
     }
 
     public mutating func resetAll() {
@@ -471,7 +495,8 @@ public struct GPUWatchEngine: Sendable {
         guard sample.processQueryStatus == .available else {
             if var current = tracked[rule.id]?[serverID] {
                 for pid in current.keys {
-                    current[pid]?.misses = 0
+                    current[pid]?.gpuMisses = 0
+                    current[pid]?.exitMisses = 0
                 }
                 tracked[rule.id, default: [:]][serverID] = current
             }
@@ -485,24 +510,43 @@ public struct GPUWatchEngine: Sendable {
 
         for (pid, var entry) in current {
             guard let procs = byPID[pid], let latest = procs.first else {
-                entry.misses += 1
-                if entry.misses >= needed {
-                    let confirmedExited = sample.livePIDs.map { !$0.contains(pid) } ?? false
+                entry.gpuMisses += 1
+                if sample.livePIDs?.contains(pid) == false {
+                    entry.exitMisses += 1
+                } else {
+                    entry.exitMisses = 0
+                }
+
+                // Only consecutive complete `ps` listings missing the PID confirm an exit.
+                // Keep tracking after a GPU release so the eventual exit is reported too.
+                if entry.exitMisses >= needed {
                     events.append(exitEvent(
                         rule: rule,
                         serverID: serverID,
                         serverName: serverName,
                         entry: entry,
-                        confirmedExited: confirmedExited
+                        confirmedExited: true
                     ))
                     current[pid] = nil
+                } else if !entry.didReportRelease && entry.gpuMisses >= needed {
+                    entry.didReportRelease = true
+                    events.append(exitEvent(
+                        rule: rule,
+                        serverID: serverID,
+                        serverName: serverName,
+                        entry: entry,
+                        confirmedExited: false
+                    ))
+                    current[pid] = entry
                 } else {
                     current[pid] = entry
                 }
                 continue
             }
-            // Owner change or start-time/elapsed-time regression means the PID was reused.
-            if !isSameProcess(entry, candidate: latest, observedAt: sample.updatedAt) {
+            // Owner change or start-time/elapsed-time regression means the PID was reused;
+            // temporarily missing ownership (e.g. a failed ps lookup) keeps the tracked entry intact.
+            switch processIdentity(of: entry, against: latest, observedAt: sample.updatedAt) {
+            case .replaced:
                 events.append(exitEvent(
                     rule: rule,
                     serverID: serverID,
@@ -512,14 +556,24 @@ public struct GPUWatchEngine: Sendable {
                 ))
                 current[pid] = nil
                 continue
+            case .unknownOwner:
+                entry.gpuMisses = 0
+                entry.exitMisses = 0
+                entry.didReportRelease = false
+                entry.gpuIndexes = Set(procs.compactMap(\.gpuIndex))
+                current[pid] = entry
+                continue
+            case .same:
+                entry.gpuMisses = 0
+                entry.exitMisses = 0
+                entry.didReportRelease = false
+                entry.process = latest
+                entry.gpuIndexes = Set(procs.compactMap(\.gpuIndex))
+                if entry.estimatedStartTime == nil, let elapsed = latest.elapsedSeconds {
+                    entry.estimatedStartTime = sample.updatedAt.timeIntervalSince1970 - Double(elapsed)
+                }
+                current[pid] = entry
             }
-            entry.misses = 0
-            entry.process = latest
-            entry.gpuIndexes = Set(procs.compactMap(\.gpuIndex))
-            if entry.estimatedStartTime == nil, let elapsed = latest.elapsedSeconds {
-                entry.estimatedStartTime = sample.updatedAt.timeIntervalSince1970 - Double(elapsed)
-            }
-            current[pid] = entry
         }
 
         for (pid, procs) in byPID where current[pid] == nil {
@@ -536,21 +590,32 @@ public struct GPUWatchEngine: Sendable {
         return events
     }
 
-    private func isSameProcess(
-        _ tracked: TrackedProcess,
-        candidate: GPUProcessInfo,
+    private enum ProcessIdentityMatch {
+        case same
+        case unknownOwner
+        case replaced
+    }
+
+    private func processIdentity(
+        of tracked: TrackedProcess,
+        against candidate: GPUProcessInfo,
         observedAt: Date
-    ) -> Bool {
-        guard candidate.isOwnedByLoginUser == true else { return false }
-        if tracked.process.username != candidate.username { return false }
+    ) -> ProcessIdentityMatch {
+        if candidate.isOwnedByLoginUser == false { return .replaced }
+        if let prevUser = tracked.process.username,
+           let nowUser = candidate.username,
+           prevUser != nowUser {
+            return .replaced
+        }
         if let before = tracked.process.elapsedSeconds, let now = candidate.elapsedSeconds {
-            if now + 5 < before { return false }
+            if now + 5 < before { return .replaced }
             if let prevStart = tracked.estimatedStartTime {
                 let candidateStart = observedAt.timeIntervalSince1970 - Double(now)
-                if abs(candidateStart - prevStart) > 15 { return false }
+                if abs(candidateStart - prevStart) > 15 { return .replaced }
             }
         }
-        return true
+        if candidate.isOwnedByLoginUser == nil { return .unknownOwner }
+        return .same
     }
 
     private func exitEvent(

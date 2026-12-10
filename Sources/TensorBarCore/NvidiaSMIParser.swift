@@ -39,6 +39,7 @@ public enum NvidiaSMIParser {
     static let appsSectionMarker = "---TENSORBAR_APPS---"
     static let appsStatusSectionMarker = "---TENSORBAR_APPS_STATUS---"
     static let usersSectionMarker = "---TENSORBAR_USERS---"
+    static let usersDoneSectionMarker = "---TENSORBAR_USERS_DONE---"
 
     public static let gpuQueryCommand =
         "nvidia-smi --query-gpu=index,uuid,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,power.limit --format=csv,noheader,nounits"
@@ -68,7 +69,7 @@ public enum NvidiaSMIParser {
             "printf '\\n\(appsStatusSectionMarker)\\n%s\\n' \"${_tb_apps_rc:-0}\"",
             "printf '\\n\(usersSectionMarker)\\n'",
             "printf 'ME %s\\n' \"$(id -un 2>/dev/null)\"",
-            "ps -eo pid=,user:32=,etimes=,args= 2>/dev/null || ps -eo pid=,user:32= 2>/dev/null || ps -eo pid=,user= 2>/dev/null || true"
+            "{ ps -eo pid=,user:32=,etimes=,args= 2>/dev/null || ps -eo pid=,user:32= 2>/dev/null || ps -eo pid=,user= 2>/dev/null; } && printf '\\n\(usersDoneSectionMarker)\\n' || true"
         ].joined(separator: "; ")
         let script = "\(gpuQueryCommand) && printf '\\n\(gpusDoneSectionMarker)\\n' && \(boundedRemoteScript(supplemental, timeoutSeconds: supplementalQueryTimeoutSeconds))"
         return "/bin/sh -c \(SSHDestination.posixSingleQuoted(script))"
@@ -115,7 +116,7 @@ public enum NvidiaSMIParser {
         let processQueryStatus = parseAppsStatus(sections.appsStatus)
         let psInfo = parseUsersSection(sections.users)
         let processes = parseAppsSection(sections.apps, gpus: gpus, psInfo: psInfo)
-        let livePIDs = psInfo.byPID.isEmpty ? nil : Set(psInfo.byPID.keys)
+        let livePIDs = (sections.usersComplete && !psInfo.byPID.isEmpty) ? Set(psInfo.byPID.keys) : nil
         return NvidiaSMISnapshot(
             gpus: gpus,
             processes: processes,
@@ -126,13 +127,14 @@ public enum NvidiaSMIParser {
 
     private static func splitSections(
         _ output: String
-    ) -> (gpus: String, apps: String, appsStatus: String, users: String) {
+    ) -> (gpus: String, apps: String, appsStatus: String, users: String, usersComplete: Bool) {
         var gpuLines: [String] = []
         var appLines: [String] = []
         var statusLines: [String] = []
         var userLines: [String] = []
+        var usersComplete = false
 
-        enum Section { case gpus, afterGPUs, apps, appsStatus, users }
+        enum Section { case gpus, afterGPUs, apps, appsStatus, users, afterUsers }
         var current: Section = .gpus
 
         for rawLine in output.components(separatedBy: .newlines) {
@@ -153,9 +155,14 @@ public enum NvidiaSMIParser {
                 current = .users
                 continue
             }
+            if trimmedLine == usersDoneSectionMarker {
+                usersComplete = true
+                current = .afterUsers
+                continue
+            }
             switch current {
             case .gpus: gpuLines.append(rawLine)
-            case .afterGPUs: break
+            case .afterGPUs, .afterUsers: break
             case .apps: appLines.append(rawLine)
             case .appsStatus: statusLines.append(rawLine)
             case .users: userLines.append(rawLine)
@@ -166,7 +173,8 @@ public enum NvidiaSMIParser {
             gpus: gpuLines.joined(separator: "\n"),
             apps: appLines.joined(separator: "\n"),
             appsStatus: statusLines.joined(separator: "\n"),
-            users: userLines.joined(separator: "\n")
+            users: userLines.joined(separator: "\n"),
+            usersComplete: usersComplete
         )
     }
 
