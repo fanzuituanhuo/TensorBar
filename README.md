@@ -32,6 +32,18 @@ A native macOS menu bar and desktop app for monitoring remote NVIDIA GPUs over S
 
 ---
 
+## Why TensorBar?
+
+Checking GPU availability across lab servers or cloud instances usually means keeping multiple SSH terminals open to run `nvidia-smi`, or deploying heavy web dashboards on every machine.
+
+TensorBar is built to stay lightweight and out of your way:
+
+- **Zero server setup.** Reuses your existing `~/.ssh/config` and `nvidia-smi` — nothing to install or maintain on remote hosts.
+- **Menu bar speed, workspace depth.** Glance at free GPUs from the macOS menu bar, or open the three-column workspace for live charts and process details.
+- **Local-first by design.** Your SSH aliases, settings, and telemetry stay strictly on your Mac.
+
+---
+
 ## Features
 
 - **Menu Bar Live Summary** — Shows free/total GPUs in the macOS menu bar (e.g. `3/8 GPU`) with a compact popover for quick status checks.
