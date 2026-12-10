@@ -3,30 +3,20 @@ import SwiftUI
 import TensorBarCore
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    var openDashboard: (() -> Void)?
+
     func applicationDidFinishLaunching(_ notification: Notification) {
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(handleWindowWillClose),
-            name: NSWindow.willCloseNotification,
-            object: nil
-        )
+        NSApp.setActivationPolicy(.regular)
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         false
     }
 
-    @objc private func handleWindowWillClose(_ notification: Notification) {
-        DispatchQueue.main.async {
-            let hasVisibleMainWindow = NSApp.windows.contains { window in
-                (window.isVisible || window.styleMask.contains(.fullScreen))
-                    && window.canBecomeMain
-                    && !(window is NSPanel)
-            }
-            if !hasVisibleMainWindow {
-                NSApp.setActivationPolicy(.accessory)
-            }
-        }
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
+        guard !hasVisibleWindows, let openDashboard else { return true }
+        openDashboard()
+        return false
     }
 }
 
@@ -93,14 +83,15 @@ struct TensorBarApp: App {
         } label: {
             MenuBarLabelView(store: store)
                 .onAppear {
+                    appDelegate.openDashboard = { [openWindow] in
+                        openWindow(id: Self.dashboardWindowID)
+                    }
                     guard !didCheckStartupPresentation else { return }
                     didCheckStartupPresentation = true
                     if store.showWelcomeOnLaunch {
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
                             openCenteredWindow(id: Self.welcomeWindowID)
                         }
-                    } else {
-                        NSApp.setActivationPolicy(.accessory)
                     }
                 }
         }
@@ -118,7 +109,6 @@ struct TensorBarApp: App {
     }
 
     private func openCenteredWindow(id: String) {
-        NSApp.setActivationPolicy(.regular)
         openWindow(id: id)
         NSApp.activate(ignoringOtherApps: true)
     }

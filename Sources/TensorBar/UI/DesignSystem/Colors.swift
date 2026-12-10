@@ -11,8 +11,9 @@ enum TBColors {
     static let border = adaptive(dark: 0x34373F, light: 0xE2E5EC)
     static let subtleBorder = adaptive(dark: 0x2A2D34, light: 0xEBEEF3)
 
-    // Semantic accents (Dark: #91A8ED / #64C99B / #E5B873)
+    // Semantic accents (Dark: #91A8ED / #A88CE8 / #64C99B / #E5B873)
     static let accent = adaptive(dark: 0x91A8ED, light: 0x4A66C2)
+    static let vram = adaptive(dark: 0xA88CE8, light: 0x7A5BC7)
     static let available = adaptive(dark: 0x64C99B, light: 0x268B5F)
     static let warning = adaptive(dark: 0xE5B873, light: 0xB87E29)
     static let critical = adaptive(dark: 0xDF7A7A, light: 0xC44545)

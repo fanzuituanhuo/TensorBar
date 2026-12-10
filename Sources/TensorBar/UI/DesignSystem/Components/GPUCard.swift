@@ -12,17 +12,43 @@ struct GPUCard: View {
     var body: some View {
         Button(action: onSelect) {
             VStack(alignment: .leading, spacing: TBSpacing.sm) {
-                // Header row: Name · index  +  Availability / Utilization
+                // Header row: status dot + GPU index (left) and model name (right)
                 HStack(alignment: .firstTextBaseline, spacing: TBSpacing.sm) {
                     HStack(spacing: 6) {
                         Circle()
                             .fill(statusColor)
                             .frame(width: 7, height: 7)
 
-                        Text("\(gpu.shortName) · \(gpu.index)")
+                        Text("GPU \(gpu.index)")
                             .font(TBTypography.cardTitle)
                             .foregroundStyle(TBColors.textPrimary)
                             .lineLimit(1)
+                    }
+
+                    Spacer(minLength: TBSpacing.xs)
+
+                    Text(gpu.shortName)
+                        .font(TBTypography.caption)
+                        .foregroundStyle(TBColors.textSecondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+
+                // Primary compute utilization headline
+                HStack(alignment: .firstTextBaseline, spacing: TBSpacing.xs) {
+                    if let utilization = gpu.utilizationPercent {
+                        HStack(alignment: .firstTextBaseline, spacing: 2) {
+                            Text("\(utilization)")
+                                .font(TBTypography.metricLarge)
+                                .foregroundStyle(TBColors.textPrimary)
+                            Text("%")
+                                .font(TBTypography.label)
+                                .foregroundStyle(TBColors.textSecondary)
+                        }
+                    } else {
+                        Text("—")
+                            .font(TBTypography.metricLarge)
+                            .foregroundStyle(TBColors.textTertiary)
                     }
 
                     Spacer()
@@ -31,55 +57,88 @@ struct GPUCard: View {
                         Text("Available")
                             .font(TBTypography.label)
                             .foregroundStyle(TBColors.available)
-                    } else if let utilization = gpu.utilizationPercent {
-                        Text("\(utilization)%")
-                            .font(TBTypography.metricMedium)
-                            .foregroundStyle(TBColors.textPrimary)
-                    } else {
+                    } else if gpu.availability == .unknown {
                         Text("Unknown")
                             .font(TBTypography.label)
                             .foregroundStyle(TBColors.textTertiary)
                     }
                 }
 
+                // Compute utilization bar
+                VStack(alignment: .leading, spacing: TBSpacing.xs) {
+                    Text("Compute utilization")
+                        .font(TBTypography.caption)
+                        .foregroundStyle(TBColors.textSecondary)
+
+                    progressBar(ratio: computeRatio, color: computeBarColor)
+                }
+
                 // VRAM utilization bar
-                GeometryReader { geo in
-                    ZStack(alignment: .leading) {
-                        Capsule()
-                            .fill(TBColors.border.opacity(0.65))
-                        if let ratio = gpu.memoryRatio {
-                            Capsule()
-                                .fill(barColor)
-                                .frame(width: max(3, geo.size.width * ratio))
+                VStack(alignment: .leading, spacing: TBSpacing.xs) {
+                    HStack(alignment: .firstTextBaseline, spacing: TBSpacing.xs) {
+                        Text("VRAM")
+                            .font(TBTypography.caption)
+                            .foregroundStyle(TBColors.textSecondary)
+
+                        Spacer()
+
+                        if let used = gpu.memoryUsedGiB, let total = gpu.memoryTotalGiB {
+                            Text(String(format: "%.1f / %.0f GB", used, total))
+                                .font(TBTypography.metricSmall)
+                                .foregroundStyle(TBColors.textSecondary)
+                        } else {
+                            Text("Unknown")
+                                .font(TBTypography.metricSmall)
+                                .foregroundStyle(TBColors.textTertiary)
                         }
                     }
-                }
-                .frame(height: 5)
 
-                // Footer metrics: VRAM, Temp, Power
+                    progressBar(ratio: gpu.memoryRatio, color: TBColors.vram)
+                }
+
+                Rectangle()
+                    .fill(TBColors.subtleBorder)
+                    .frame(height: 1)
+                    .padding(.top, 2)
+
+                // Footer metrics: Temp (left) and Power (right)
                 HStack(spacing: TBSpacing.sm) {
-                    if let used = gpu.memoryUsedGiB, let total = gpu.memoryTotalGiB {
-                        Text(String(format: "%.1f / %.0f GB", used, total))
-                            .font(TBTypography.metricSmall)
-                            .foregroundStyle(TBColors.textSecondary)
+                    if let temp = gpu.temperatureC {
+                        HStack(spacing: 4) {
+                            Image(systemName: "thermometer.medium")
+                                .font(.system(size: 11, weight: .medium))
+                            Text("\(temp)°C")
+                                .font(TBTypography.metricSmall)
+                        }
+                        .foregroundStyle(temp >= 78 ? TBColors.warning : TBColors.textSecondary)
                     } else {
-                        Text("VRAM unknown")
-                            .font(TBTypography.metricSmall)
-                            .foregroundStyle(TBColors.textTertiary)
+                        HStack(spacing: 4) {
+                            Image(systemName: "thermometer.medium")
+                                .font(.system(size: 11, weight: .medium))
+                            Text("—")
+                                .font(TBTypography.metricSmall)
+                        }
+                        .foregroundStyle(TBColors.textTertiary)
                     }
 
                     Spacer()
 
-                    if let temp = gpu.temperatureC {
-                        Text("\(temp)°C")
-                            .font(TBTypography.metricSmall)
-                            .foregroundStyle(temp >= 78 ? TBColors.warning : TBColors.textSecondary)
-                    }
-
                     if let power = gpu.powerDrawW {
-                        Text("\(Int(power.rounded()))W")
-                            .font(TBTypography.metricSmall)
-                            .foregroundStyle(TBColors.textTertiary)
+                        HStack(spacing: 4) {
+                            Image(systemName: "bolt")
+                                .font(.system(size: 11, weight: .medium))
+                            Text("\(Int(power.rounded())) W")
+                                .font(TBTypography.metricSmall)
+                        }
+                        .foregroundStyle(TBColors.textSecondary)
+                    } else {
+                        HStack(spacing: 4) {
+                            Image(systemName: "bolt")
+                                .font(.system(size: 11, weight: .medium))
+                            Text("—")
+                                .font(TBTypography.metricSmall)
+                        }
+                        .foregroundStyle(TBColors.textTertiary)
                     }
                 }
             }
@@ -100,6 +159,26 @@ struct GPUCard: View {
         .onHover { isHovering = $0 }
     }
 
+    private func progressBar(ratio: Double?, color: Color) -> some View {
+        GeometryReader { geo in
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(TBColors.border.opacity(0.65))
+                if let ratio, ratio > 0 {
+                    Capsule()
+                        .fill(color)
+                        .frame(width: max(3, geo.size.width * min(ratio, 1)))
+                }
+            }
+        }
+        .frame(height: 5)
+    }
+
+    private var computeRatio: Double? {
+        guard let utilization = gpu.utilizationPercent else { return nil }
+        return min(max(Double(utilization) / 100.0, 0), 1)
+    }
+
     private var backgroundColor: Color {
         if isSelected { return TBColors.surfaceSelected }
         if isHovering { return TBColors.surfaceHover }
@@ -110,7 +189,7 @@ struct GPUCard: View {
         TBColors.availabilityColor(for: gpu.availability)
     }
 
-    private var barColor: Color {
+    private var computeBarColor: Color {
         switch gpu.availability {
         case .available: return TBColors.available
         case .light: return TBColors.warning
