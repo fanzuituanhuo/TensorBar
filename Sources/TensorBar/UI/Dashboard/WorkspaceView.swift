@@ -12,6 +12,7 @@ struct WorkspaceView: View {
 
     @State private var selection: SidebarSelection? = .overview
     @State private var selectedGPUIndex: Int? = 0
+    @State private var selectedProcessID: String?
     @State private var selectedRange: ChartTimeRange = .oneHour
     @State private var searchText: String = ""
     @State private var toast: ToastMessage?
@@ -100,6 +101,7 @@ struct WorkspaceView: View {
             }
         }
         .onChange(of: selection) { _, newValue in
+            selectedProcessID = nil
             if case .server(let id) = newValue,
                let snapshot = store.snapshots.first(where: { $0.id == id }) {
                 selectedGPUIndex = snapshot.gpus.first?.index
@@ -195,6 +197,7 @@ struct WorkspaceView: View {
                             store: store,
                             snapshot: snapshot,
                             selectedGPUIndex: $selectedGPUIndex,
+                            selectedProcessID: $selectedProcessID,
                             selectedRange: $selectedRange,
                             searchText: searchText,
                             onCopy: showToast
@@ -234,6 +237,8 @@ struct WorkspaceView: View {
             GPUInspectorView(
                 snapshot: snapshot,
                 selectedGPU: gpu,
+                selectedProcess: snapshot.processes.first { $0.id == selectedProcessID },
+                onCloseProcess: { selectedProcessID = nil },
                 refreshIntervalSeconds: store.refreshIntervalSeconds,
                 onCopy: showToast,
                 onRefresh: {

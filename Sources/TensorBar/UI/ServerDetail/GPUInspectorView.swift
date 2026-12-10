@@ -4,6 +4,8 @@ import TensorBarCore
 struct GPUInspectorView: View {
     let snapshot: ServerSnapshot
     let selectedGPU: GPUInfo?
+    var selectedProcess: GPUProcessInfo?
+    var onCloseProcess: () -> Void = {}
     let refreshIntervalSeconds: Int
     let onCopy: (String) -> Void
     let onRefresh: () -> Void
@@ -11,7 +13,9 @@ struct GPUInspectorView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: TBSpacing.lg) {
-                if let gpu = selectedGPU {
+                if let process = selectedProcess {
+                    processInspector(process)
+                } else if let gpu = selectedGPU {
                     gpuHeader(gpu)
                     telemetrySection(gpu)
                     quickActionsSection(gpu)
@@ -22,6 +26,87 @@ struct GPUInspectorView: View {
             .padding(TBSpacing.lg)
         }
         .background(TBColors.background)
+    }
+
+    private func processInspector(_ process: GPUProcessInfo) -> some View {
+        VStack(alignment: .leading, spacing: TBSpacing.lg) {
+            VStack(alignment: .leading, spacing: TBSpacing.sm) {
+                HStack {
+                    Text("PROCESS")
+                        .font(TBTypography.micro)
+                        .foregroundStyle(TBColors.textTertiary)
+                    Spacer()
+                    Button(action: onCloseProcess) {
+                        Label("Back to GPU", systemImage: "chevron.backward")
+                            .font(TBTypography.caption)
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(TBColors.accent)
+                }
+                Text(process.displayName)
+                    .font(TBTypography.sectionTitle)
+                    .foregroundStyle(TBColors.textPrimary)
+                    .lineLimit(2)
+            }
+            .padding(TBSpacing.md)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(TBColors.surface, in: RoundedRectangle(cornerRadius: TBSpacing.cardRadius, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: TBSpacing.cardRadius, style: .continuous)
+                    .stroke(TBColors.border, lineWidth: 1)
+            )
+
+            VStack(spacing: 0) {
+                inspectorRow("PID", value: "\(process.pid)")
+                Divider().overlay(TBColors.subtleBorder)
+                inspectorRow("User", value: process.username ?? "Unknown")
+                Divider().overlay(TBColors.subtleBorder)
+                inspectorRow("GPU", value: process.gpuIndex.map(String.init) ?? "—")
+                Divider().overlay(TBColors.subtleBorder)
+                inspectorRow("Elapsed", value: process.elapsedLabel ?? "Unknown")
+                Divider().overlay(TBColors.subtleBorder)
+                inspectorRow(
+                    "VRAM",
+                    value: process.usedMemoryGiB.map { String(format: "%.2f GB", $0) } ?? "—"
+                )
+            }
+            .background(TBColors.surface, in: RoundedRectangle(cornerRadius: TBSpacing.cardRadius, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: TBSpacing.cardRadius, style: .continuous)
+                    .stroke(TBColors.border, lineWidth: 1)
+            )
+
+            VStack(alignment: .leading, spacing: TBSpacing.sm) {
+                Text("COMMAND")
+                    .font(TBTypography.micro)
+                    .foregroundStyle(TBColors.textTertiary)
+                Text(process.command ?? "Command line unavailable (insufficient permissions on the host)")
+                    .font(TBTypography.monoCode)
+                    .foregroundStyle(process.command == nil ? TBColors.textTertiary : TBColors.textPrimary)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(TBSpacing.md)
+                    .background(TBColors.surface, in: RoundedRectangle(cornerRadius: TBSpacing.controlRadius, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: TBSpacing.controlRadius, style: .continuous)
+                            .stroke(TBColors.border, lineWidth: 1)
+                    )
+                if let command = process.command {
+                    Button {
+                        onCopy(command)
+                    } label: {
+                        Label("Copy Command", systemImage: "doc.on.doc")
+                            .font(TBTypography.caption)
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+                Text("Secret-looking values are masked.")
+                    .font(TBTypography.micro)
+                    .foregroundStyle(TBColors.textTertiary)
+            }
+        }
     }
 
     private func gpuHeader(_ gpu: GPUInfo) -> some View {

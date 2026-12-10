@@ -1635,3 +1635,59 @@ private final class LockedFlag: @unchecked Sendable {
         value = newValue
     }
 }
+
+@Suite("Process details")
+struct ProcessDetailsTests {
+    private static let gpus = """
+    0, GPU-11111111-2222-3333-4444-555555555550, NVIDIA GeForce RTX 4090, 100, 16076, 24564, 67, 359.0, 450.0
+    ---TENSORBAR_GPUS_DONE---
+    """
+
+    @Test("Parses elapsed time, command, and login-user ownership")
+    func parsesPSDetails() throws {
+        let sample = Self.gpus + """
+
+        ---TENSORBAR_APPS---
+        GPU-11111111-2222-3333-4444-555555555550, 100, /usr/bin/python, 8000
+        GPU-11111111-2222-3333-4444-555555555550, 200, /usr/bin/python, 4000
+        GPU-11111111-2222-3333-4444-555555555550, 300, /usr/bin/python, 2000
+        ---TENSORBAR_APPS_STATUS---
+        0
+        ---TENSORBAR_USERS---
+        ME alice
+        100 alice                              9240 python train.py --token abc123 --lr 0.1
+        200 bob                                  60 python evaluate.py API_KEY=zzz
+        """
+        let snapshot = try NvidiaSMIParser.parseSnapshot(sample)
+        let byPID = Dictionary(uniqueKeysWithValues: snapshot.processes.map { ($0.pid, $0) })
+        #expect(byPID[100]?.elapsedSeconds == 9240)
+        #expect(byPID[100]?.elapsedLabel == "2h 34m")
+        #expect(byPID[100]?.command == "python train.py --token *** --lr 0.1")
+        #expect(byPID[100]?.displayName == "train.py")
+        #expect(byPID[100]?.isOwnedByLoginUser == true)
+        #expect(byPID[200]?.isOwnedByLoginUser == false)
+        #expect(byPID[200]?.command == "python evaluate.py API_KEY=***")
+        // Not visible to ps: ownership is unknown, not "not mine".
+        #expect(byPID[300]?.isOwnedByLoginUser == nil)
+        #expect(byPID[300]?.command == nil)
+    }
+
+    @Test("Falls back to pid/user-only ps output")
+    func legacyPS() throws {
+        let sample = Self.gpus + """
+
+        ---TENSORBAR_APPS---
+        GPU-11111111-2222-3333-4444-555555555550, 100, /usr/bin/python, 8000
+        ---TENSORBAR_APPS_STATUS---
+        0
+        ---TENSORBAR_USERS---
+        100 alice
+        """
+        let process = try #require(try NvidiaSMIParser.parseSnapshot(sample).processes.first)
+        #expect(process.username == "alice")
+        #expect(process.elapsedSeconds == nil)
+        #expect(process.command == nil)
+        #expect(process.isOwnedByLoginUser == nil)
+        #expect(process.displayName == "python")
+    }
+}

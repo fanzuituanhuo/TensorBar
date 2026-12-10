@@ -63,7 +63,8 @@ public enum NvidiaSMIParser {
             "\(computeAppsQueryCommand) 2>/dev/null || _tb_apps_rc=$?",
             "printf '\\n\(appsStatusSectionMarker)\\n%s\\n' \"${_tb_apps_rc:-0}\"",
             "printf '\\n\(usersSectionMarker)\\n'",
-            "ps -eo pid=,user:32= 2>/dev/null || ps -eo pid=,user= 2>/dev/null || true"
+            "printf 'ME %s\\n' \"$(id -un 2>/dev/null)\"",
+            "ps -eo pid=,user:32=,etimes=,args= 2>/dev/null || ps -eo pid=,user:32= 2>/dev/null || ps -eo pid=,user= 2>/dev/null || true"
         ].joined(separator: "; ")
         let script = "\(gpuQueryCommand) && printf '\\n\(gpusDoneSectionMarker)\\n' && \(boundedRemoteScript(supplemental, timeoutSeconds: supplementalQueryTimeoutSeconds))"
         return "/bin/sh -c \(SSHDestination.posixSingleQuoted(script))"
@@ -108,8 +109,8 @@ public enum NvidiaSMIParser {
         let sections = splitSections(trimmed)
         let gpus = try parseGPULines(sections.gpus)
         let processQueryStatus = parseAppsStatus(sections.appsStatus)
-        let userByPID = parseUsersSection(sections.users)
-        let processes = parseAppsSection(sections.apps, gpus: gpus, userByPID: userByPID)
+        let psInfo = parseUsersSection(sections.users)
+        let processes = parseAppsSection(sections.apps, gpus: gpus, psInfo: psInfo)
         return NvidiaSMISnapshot(
             gpus: gpus,
             processes: processes,
@@ -231,27 +232,46 @@ public enum NvidiaSMIParser {
         return gpus.sorted { $0.index < $1.index }
     }
 
-    private static func parseUsersSection(_ section: String) -> [Int: String] {
-        var map: [Int: String] = [:]
+    struct PSInfo: Equatable {
+        var user: String
+        var elapsedSeconds: Int?
+        var command: String?
+    }
+
+    struct PSTable: Equatable {
+        var loginUser: String?
+        var byPID: [Int: PSInfo] = [:]
+    }
+
+    /// Lines look like `pid user [etimes args...]`; older `ps` builds only give `pid user`.
+    /// A leading `ME <name>` line carries the SSH login user.
+    private static func parseUsersSection(_ section: String) -> PSTable {
+        var table = PSTable()
         for rawLine in section.components(separatedBy: .newlines) {
-            let parts = rawLine.split(maxSplits: 1, omittingEmptySubsequences: true, whereSeparator: \.isWhitespace)
-            guard parts.count == 2,
-                  let pid = Int(parts[0])
-            else {
+            let parts = rawLine.split(maxSplits: 3, omittingEmptySubsequences: true, whereSeparator: \.isWhitespace)
+            if parts.count == 2, parts[0] == "ME" {
+                table.loginUser = String(parts[1])
                 continue
             }
+            guard parts.count >= 2, let pid = Int(parts[0]) else { continue }
             let user = String(parts[1]).trimmingCharacters(in: .whitespacesAndNewlines)
-            if !user.isEmpty {
-                map[pid] = user
+            guard !user.isEmpty else { continue }
+            var info = PSInfo(user: user)
+            if parts.count >= 3, let etimes = Int(parts[2]) {
+                info.elapsedSeconds = etimes
+                if parts.count == 4 {
+                    info.command = CommandRedactor.redact(String(parts[3]))
+                }
             }
+            table.byPID[pid] = info
         }
-        return map
+        return table
     }
 
     private static func parseAppsSection(
         _ section: String,
         gpus: [GPUInfo],
-        userByPID: [Int: String]
+        psInfo: PSTable
     ) -> [GPUProcessInfo] {
         let indexByUUID: [String: Int] = Dictionary(
             gpus.compactMap { gpu in gpu.uuid.map { ($0, gpu.index) } },
@@ -279,14 +299,24 @@ public enum NvidiaSMIParser {
             let usedMemoryMiB = parseOptionalInt(columns[columns.count - 1])
             let processName = columns[2..<(columns.count - 1)].joined(separator: ", ")
 
+            let ps = psInfo.byPID[pid]
+            var owned: Bool?
+            if let loginUser = psInfo.loginUser, let user = ps?.user {
+                // `ps user:32` can truncate long names with a trailing `+`.
+                let u = user.hasSuffix("+") ? String(user.dropLast()) : user
+                owned = user == loginUser || (user.hasSuffix("+") && loginUser.hasPrefix(u))
+            }
             processes.append(
                 GPUProcessInfo(
                     pid: pid,
                     gpuUUID: gpuUUID,
                     gpuIndex: indexByUUID[gpuUUID],
-                    username: userByPID[pid],
+                    username: ps?.user,
                     processName: processName,
-                    usedMemoryMiB: usedMemoryMiB
+                    usedMemoryMiB: usedMemoryMiB,
+                    elapsedSeconds: ps?.elapsedSeconds,
+                    command: ps?.command,
+                    isOwnedByLoginUser: owned
                 )
             )
         }

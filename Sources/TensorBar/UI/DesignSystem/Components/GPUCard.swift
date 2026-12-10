@@ -82,10 +82,13 @@ struct GPUCard: View {
 
                         Spacer()
 
-                        if let used = gpu.memoryUsedGiB, let total = gpu.memoryTotalGiB {
+                        if let used = gpu.memoryUsedGiB, let total = gpu.memoryTotalGiB, let free = gpu.memoryFreeGiB {
                             Text(String(format: "%.1f / %.0f GB", used, total))
                                 .font(TBTypography.metricSmall)
                                 .foregroundStyle(TBColors.textSecondary)
+                            Text(String(format: "· %.1f free", free))
+                                .font(TBTypography.metricSmall)
+                                .foregroundStyle(isStale ? TBColors.textTertiary : TBColors.available)
                         } else {
                             Text("Unknown")
                                 .font(TBTypography.metricSmall)

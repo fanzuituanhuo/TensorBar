@@ -89,6 +89,12 @@ public struct GPUInfo: Identifiable, Sendable, Equatable, Codable {
         memoryTotalMiB.map { Double($0) / 1024.0 }
     }
 
+    /// Unused VRAM in GiB; nil when used or total is unknown.
+    public var memoryFreeGiB: Double? {
+        guard let used = memoryUsedGiB, let total = memoryTotalGiB else { return nil }
+        return max(0, total - used)
+    }
+
     public var shortName: String {
         var result = name
         let prefixes = [
@@ -136,6 +142,12 @@ public struct GPUProcessInfo: Identifiable, Sendable, Equatable, Codable {
     public let username: String?
     public let processName: String
     public let usedMemoryMiB: Int?
+    /// Seconds since the process started (`ps etimes`); nil when the host's `ps` cannot report it.
+    public let elapsedSeconds: Int?
+    /// Full command line with secret-looking values redacted; nil when unavailable.
+    public let command: String?
+    /// Whether the process belongs to the SSH login user; nil when either side is unknown.
+    public let isOwnedByLoginUser: Bool?
 
     public var id: String {
         let gpuKey = gpuUUID ?? gpuIndex.map(String.init) ?? "unknown"
@@ -148,7 +160,10 @@ public struct GPUProcessInfo: Identifiable, Sendable, Equatable, Codable {
         gpuIndex: Int? = nil,
         username: String? = nil,
         processName: String,
-        usedMemoryMiB: Int? = nil
+        usedMemoryMiB: Int? = nil,
+        elapsedSeconds: Int? = nil,
+        command: String? = nil,
+        isOwnedByLoginUser: Bool? = nil
     ) {
         self.pid = pid
         let trimmedUUID = gpuUUID?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -158,6 +173,41 @@ public struct GPUProcessInfo: Identifiable, Sendable, Equatable, Codable {
         self.username = (trimmedUser?.isEmpty == false) ? trimmedUser : nil
         self.processName = processName.trimmingCharacters(in: .whitespacesAndNewlines)
         self.usedMemoryMiB = usedMemoryMiB
+        self.elapsedSeconds = elapsedSeconds.flatMap { $0 >= 0 ? $0 : nil }
+        let trimmedCommand = command?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.command = (trimmedCommand?.isEmpty == false) ? trimmedCommand : nil
+        self.isOwnedByLoginUser = isOwnedByLoginUser
+    }
+
+    /// Compact run time such as `42m`, `2h 34m`, `3d 4h`.
+    public var elapsedLabel: String? {
+        guard let seconds = elapsedSeconds else { return nil }
+        let minutes = seconds / 60
+        if minutes < 1 { return "\(seconds)s" }
+        if minutes < 60 { return "\(minutes)m" }
+        let hours = minutes / 60
+        if hours < 24 { return String(format: "%dh %02dm", hours, minutes % 60) }
+        return "\(hours / 24)d \(hours % 24)h"
+    }
+
+    /// Primary label for lists: the script a `python` / `torchrun` style command runs,
+    /// falling back to the executable name.
+    public var displayName: String {
+        guard let command else { return shortProcessName }
+        let tokens = command.split(whereSeparator: \.isWhitespace).map(String.init)
+        let interpreters = ["python", "python3", "torchrun", "accelerate", "deepspeed", "uv", "poetry", "conda", "bash", "sh"]
+        guard let first = tokens.first else { return shortProcessName }
+        let exe = (first as NSString).lastPathComponent
+        let isInterpreter = interpreters.contains(exe) || exe.hasPrefix("python")
+        guard isInterpreter else { return exe }
+        var skipNext = false
+        for token in tokens.dropFirst() {
+            if skipNext { skipNext = false; continue }
+            if token == "-m" || token == "-c" { skipNext = false; continue }
+            if token.hasPrefix("-") { continue }
+            return (token as NSString).lastPathComponent
+        }
+        return exe
     }
 
     public var usedMemoryGiB: Double? {

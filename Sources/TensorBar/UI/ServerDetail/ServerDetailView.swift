@@ -5,6 +5,7 @@ struct ServerDetailView: View {
     let store: GPUStore
     let snapshot: ServerSnapshot
     @Binding var selectedGPUIndex: Int?
+    @Binding var selectedProcessID: String?
     @Binding var selectedRange: ChartTimeRange
     let searchText: String
     let onCopy: (String) -> Void
@@ -123,6 +124,7 @@ struct ServerDetailView: View {
                                     isStale: snapshot.isStale
                                 ) {
                                     selectedGPUIndex = gpu.index
+                                    selectedProcessID = nil
                                 }
                             }
                         }
@@ -136,9 +138,11 @@ struct ServerDetailView: View {
                         processQueryStatus: snapshot.processQueryStatus,
                         gpus: snapshot.gpus,
                         selectedGPUIndex: activeGPU?.index,
+                        selectedProcessID: selectedProcessID,
                         isStale: snapshot.isStale
-                    ) { gpuIndex in
-                        selectedGPUIndex = gpuIndex
+                    ) { process in
+                        if let gpuIndex = process.gpuIndex { selectedGPUIndex = gpuIndex }
+                        selectedProcessID = (selectedProcessID == process.id) ? nil : process.id
                     }
                 }
 
@@ -230,9 +234,10 @@ struct ServerDetailView: View {
         guard !snapshot.gpus.isEmpty else { return nil }
         if snapshot.isStale { return "Cached reading" }
         guard snapshot.totalMemoryGiB > 0 else { return "VRAM unknown" }
+        let free = String(format: "%.0f GB free", snapshot.totalMemoryFreeGiB)
         return snapshot.hasUnknownMemoryMetrics
-            ? String(format: "of %.0f GB · partial", snapshot.totalMemoryGiB)
-            : String(format: "of %.0f GB", snapshot.totalMemoryGiB)
+            ? String(format: "of %.0f GB · ", snapshot.totalMemoryGiB) + free + " · partial"
+            : String(format: "of %.0f GB · ", snapshot.totalMemoryGiB) + free
     }
 
     private var staleLastSyncLabel: String {
@@ -256,6 +261,7 @@ struct ServerDetailView: View {
         return snapshot.processes.filter { process in
             if let user = process.username, user.lowercased().contains(query) { return true }
             if process.processName.lowercased().contains(query) { return true }
+            if let command = process.command, command.lowercased().contains(query) { return true }
             if String(process.pid).contains(query) { return true }
             if let gpuIndex = process.gpuIndex,
                ("gpu \(gpuIndex)".contains(query) || "#\(gpuIndex)".contains(query) || String(gpuIndex) == query) {
