@@ -120,6 +120,8 @@ public struct SSHGPUCollector: GPUCollector {
             processes: snapshot.processes,
             processQueryStatus: snapshot.processQueryStatus,
             livePIDs: snapshot.livePIDs,
+            hostBootID: snapshot.hostBootID,
+            liveProcessStartTimes: snapshot.liveProcessStartTimes,
             updatedAt: Date(),
             latencyMs: latencyMs
         )

@@ -20,17 +20,25 @@ public struct NvidiaSMISnapshot: Sendable, Equatable {
     public let processQueryStatus: GPUProcessQueryStatus
     /// PIDs reported as alive by `ps` on the host; `nil` when `ps` output was absent or failed.
     public let livePIDs: Set<Int>?
+    /// Host boot identifier (`/proc/sys/kernel/random/boot_id` or `btime:<epoch>`).
+    public let hostBootID: String?
+    /// Normalized `lstart` start timestamp per live PID when `ps` reported `lstart`.
+    public let liveProcessStartTimes: [Int: String]?
 
     public init(
         gpus: [GPUInfo],
         processes: [GPUProcessInfo] = [],
         processQueryStatus: GPUProcessQueryStatus = .available,
-        livePIDs: Set<Int>? = nil
+        livePIDs: Set<Int>? = nil,
+        hostBootID: String? = nil,
+        liveProcessStartTimes: [Int: String]? = nil
     ) {
         self.gpus = gpus
         self.processes = processes
         self.processQueryStatus = processQueryStatus
         self.livePIDs = livePIDs
+        self.hostBootID = hostBootID
+        self.liveProcessStartTimes = liveProcessStartTimes
     }
 }
 
@@ -69,7 +77,9 @@ public enum NvidiaSMIParser {
             "printf '\\n\(appsStatusSectionMarker)\\n%s\\n' \"${_tb_apps_rc:-0}\"",
             "printf '\\n\(usersSectionMarker)\\n'",
             "printf 'ME %s\\n' \"$(id -un 2>/dev/null)\"",
-            "{ ps -eo pid=,user:32=,etimes=,args= 2>/dev/null || ps -eo pid=,user:32= 2>/dev/null || ps -eo pid=,user= 2>/dev/null; } && printf '\\n\(usersDoneSectionMarker)\\n' || true"
+            "_tb_boot=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null | tr -d ' \\t\\r\\n'); [ -z \"$_tb_boot\" ] && _tb_boot=$(awk '/^btime /{print \"btime:\"$2; exit}' /proc/stat 2>/dev/null || true); [ -n \"$_tb_boot\" ] && printf 'BOOT %s\\n' \"$_tb_boot\"",
+            // Zombies have exited even if their parent has not reaped their PID yet.
+            "{ if _tb_ps=$(LC_ALL=C ps -eo stat=,pid=,user:32=,etimes=,lstart=,args= 2>/dev/null); then printf '%s\\n' \"$_tb_ps\" | awk '$1 !~ /^Z/ {sub(/^[[:space:]]*[[:alpha:]][^[:space:]]*[[:space:]]+/, \"\"); print}'; else ps -eo pid=,user:32=,etimes=,args= 2>/dev/null || ps -eo pid=,user:32= 2>/dev/null || ps -eo pid=,user= 2>/dev/null; fi; } && printf '\\n\(usersDoneSectionMarker)\\n' || true"
         ].joined(separator: "; ")
         let script = "\(gpuQueryCommand) && printf '\\n\(gpusDoneSectionMarker)\\n' && \(boundedRemoteScript(supplemental, timeoutSeconds: supplementalQueryTimeoutSeconds))"
         return "/bin/sh -c \(SSHDestination.posixSingleQuoted(script))"
@@ -117,11 +127,23 @@ public enum NvidiaSMIParser {
         let psInfo = parseUsersSection(sections.users)
         let processes = parseAppsSection(sections.apps, gpus: gpus, psInfo: psInfo)
         let livePIDs = (sections.usersComplete && !psInfo.byPID.isEmpty) ? Set(psInfo.byPID.keys) : nil
+        let startTimes: [Int: String]? = {
+            guard sections.usersComplete else { return nil }
+            var map: [Int: String] = [:]
+            for (pid, info) in psInfo.byPID {
+                if let token = info.startTimeToken {
+                    map[pid] = token
+                }
+            }
+            return map.isEmpty ? nil : map
+        }()
         return NvidiaSMISnapshot(
             gpus: gpus,
             processes: processes,
             processQueryStatus: processQueryStatus,
-            livePIDs: livePIDs
+            livePIDs: livePIDs,
+            hostBootID: psInfo.hostBootID,
+            liveProcessStartTimes: startTimes
         )
     }
 
@@ -249,22 +271,31 @@ public enum NvidiaSMIParser {
     struct PSInfo: Equatable {
         var user: String
         var elapsedSeconds: Int?
+        var startTimeToken: String?
         var command: String?
     }
 
     struct PSTable: Equatable {
         var loginUser: String?
+        var hostBootID: String?
         var byPID: [Int: PSInfo] = [:]
     }
 
-    /// Lines look like `pid user [etimes args...]`; older `ps` builds only give `pid user`.
-    /// A leading `ME <name>` line carries the SSH login user.
+    /// Lines look like `pid user [etimes [Day Mon DD HH:MM:SS YYYY] args...]`; older `ps` builds only give `pid user`.
+    /// Leading `ME <name>` and `BOOT <id>` lines carry the SSH login user and host boot identifier.
     private static func parseUsersSection(_ section: String) -> PSTable {
         var table = PSTable()
         for rawLine in section.components(separatedBy: .newlines) {
-            let parts = rawLine.split(maxSplits: 3, omittingEmptySubsequences: true, whereSeparator: \.isWhitespace)
+            let parts = rawLine.split(maxSplits: 8, omittingEmptySubsequences: true, whereSeparator: \.isWhitespace)
             if parts.count == 2, parts[0] == "ME" {
                 table.loginUser = String(parts[1])
+                continue
+            }
+            if parts.count == 2, parts[0] == "BOOT" {
+                let boot = String(parts[1]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !boot.isEmpty {
+                    table.hostBootID = boot
+                }
                 continue
             }
             guard parts.count >= 2, let pid = Int(parts[0]) else { continue }
@@ -273,13 +304,55 @@ public enum NvidiaSMIParser {
             var info = PSInfo(user: user)
             if parts.count >= 3, let etimes = Int(parts[2]) {
                 info.elapsedSeconds = etimes
-                if parts.count == 4 {
-                    info.command = CommandRedactor.redact(String(parts[3]))
+                if parts.count >= 8,
+                   isPOSIXLStart(
+                       dayOfWeek: parts[3],
+                       month: parts[4],
+                       day: parts[5],
+                       time: parts[6],
+                       year: parts[7]
+                   ) {
+                    info.startTimeToken = parts[3...7].map(String.init).joined(separator: " ")
+                    if parts.count == 9 {
+                        info.command = CommandRedactor.redact(String(parts[8]))
+                    }
+                } else if parts.count >= 4 {
+                    let cmdStart = parts[3].startIndex
+                    let rawCommand = String(rawLine[cmdStart...])
+                    info.command = CommandRedactor.redact(rawCommand)
                 }
             }
             table.byPID[pid] = info
         }
         return table
+    }
+
+    private static let posixWeekdays: Set<Substring> = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+    private static let posixMonths: Set<Substring> = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+    private static func isPOSIXLStart(
+        dayOfWeek: Substring,
+        month: Substring,
+        day: Substring,
+        time: Substring,
+        year: Substring
+    ) -> Bool {
+        guard posixWeekdays.contains(dayOfWeek),
+              posixMonths.contains(month),
+              let dayNum = Int(day), (1...31).contains(dayNum),
+              year.count == 4, let yearNum = Int(year), (1970...2999).contains(yearNum),
+              time.count == 8
+        else {
+            return false
+        }
+        let chars = Array(time)
+        return chars[2] == ":" && chars[5] == ":"
+            && chars[0].isASCII && chars[0].isNumber
+            && chars[1].isASCII && chars[1].isNumber
+            && chars[3].isASCII && chars[3].isNumber
+            && chars[4].isASCII && chars[4].isNumber
+            && chars[6].isASCII && chars[6].isNumber
+            && chars[7].isASCII && chars[7].isNumber
     }
 
     private static func parseAppsSection(
@@ -330,7 +403,8 @@ public enum NvidiaSMIParser {
                     usedMemoryMiB: usedMemoryMiB,
                     elapsedSeconds: ps?.elapsedSeconds,
                     command: ps?.command,
-                    isOwnedByLoginUser: owned
+                    isOwnedByLoginUser: owned,
+                    startTimeToken: ps?.startTimeToken
                 )
             )
         }

@@ -148,6 +148,8 @@ public struct GPUProcessInfo: Identifiable, Sendable, Equatable, Codable {
     public let command: String?
     /// Whether the process belongs to the SSH login user; nil when either side is unknown.
     public let isOwnedByLoginUser: Bool?
+    /// Normalized `LC_ALL=C ps -o lstart=` timestamp for process identity verification.
+    public let startTimeToken: String?
 
     public var id: String {
         let gpuKey = gpuUUID ?? gpuIndex.map(String.init) ?? "unknown"
@@ -163,7 +165,8 @@ public struct GPUProcessInfo: Identifiable, Sendable, Equatable, Codable {
         usedMemoryMiB: Int? = nil,
         elapsedSeconds: Int? = nil,
         command: String? = nil,
-        isOwnedByLoginUser: Bool? = nil
+        isOwnedByLoginUser: Bool? = nil,
+        startTimeToken: String? = nil
     ) {
         self.pid = pid
         let trimmedUUID = gpuUUID?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -177,6 +180,8 @@ public struct GPUProcessInfo: Identifiable, Sendable, Equatable, Codable {
         let trimmedCommand = command?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.command = (trimmedCommand?.isEmpty == false) ? trimmedCommand : nil
         self.isOwnedByLoginUser = isOwnedByLoginUser
+        let trimmedStart = startTimeToken?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.startTimeToken = (trimmedStart?.isEmpty == false) ? trimmedStart : nil
     }
 
     /// Compact run time such as `42m`, `2h 34m`, `3d 4h`.
@@ -280,6 +285,10 @@ public struct ServerSample: Sendable, Equatable {
     public let processQueryStatus: GPUProcessQueryStatus
     /// PIDs reported as alive by `ps` on the host; `nil` when `ps` output was unavailable.
     public let livePIDs: Set<Int>?
+    /// Host boot identifier (e.g. `/proc/sys/kernel/random/boot_id` or `btime:<epoch>`).
+    public let hostBootID: String?
+    /// Normalized `lstart` timestamp per live PID when `ps` reported `lstart`.
+    public let liveProcessStartTimes: [Int: String]?
     public let updatedAt: Date
     public let latencyMs: Int
 
@@ -288,6 +297,8 @@ public struct ServerSample: Sendable, Equatable {
         processes: [GPUProcessInfo] = [],
         processQueryStatus: GPUProcessQueryStatus = .available,
         livePIDs: Set<Int>? = nil,
+        hostBootID: String? = nil,
+        liveProcessStartTimes: [Int: String]? = nil,
         updatedAt: Date = Date(),
         latencyMs: Int
     ) {
@@ -295,6 +306,8 @@ public struct ServerSample: Sendable, Equatable {
         self.processes = processes
         self.processQueryStatus = processQueryStatus
         self.livePIDs = livePIDs
+        self.hostBootID = hostBootID
+        self.liveProcessStartTimes = liveProcessStartTimes
         self.updatedAt = updatedAt
         self.latencyMs = latencyMs
     }

@@ -10,8 +10,12 @@ struct ServerDetailView: View {
     let searchText: String
     var highlightedGPUIndexes: Set<Int> = []
     let onCopy: (String) -> Void
+    let onMessage: (String) -> Void
+    let onLaunchJob: (Set<Int>?, RemoteJobRecord?) -> Void
+    let onViewJobLog: (RemoteJobRecord) -> Void
 
     @AppStorage("tensorbar.gpuHistoryExpanded") private var isHistoryExpanded = true
+    @State private var jobPendingStop: RemoteJobRecord?
 
     private let kpiColumns = [
         GridItem(.flexible(), spacing: TBSpacing.md),
@@ -111,6 +115,19 @@ struct ServerDetailView: View {
                             .buttonStyle(.plain)
                             .help(cmd)
                         }
+
+                        Button {
+                            let preselect: Set<Int>? = activeGPU.map { [$0.index] }
+                            onLaunchJob(preselect, nil)
+                        } label: {
+                            Label("Run Job", systemImage: "play.fill")
+                                .font(TBTypography.caption)
+                                .foregroundStyle(TBColors.accent)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(snapshot.isStale)
+                        .help("Run a background nohup job on this host")
                     }
 
                     if displayedGPUs.isEmpty {
@@ -157,6 +174,32 @@ struct ServerDetailView: View {
                     }
                 }
 
+                // Background Jobs (nohup) launched from TensorBar
+                let serverJobs = store.jobs(for: snapshot.id)
+                if !serverJobs.isEmpty {
+                    BackgroundJobsSection(
+                        jobs: serverJobs,
+                        snapshot: snapshot,
+                        onLaunchNew: { onLaunchJob(activeGPU.map { [$0.index] }, nil) },
+                        onViewLog: onViewJobLog,
+                        onRerun: { job in onLaunchJob(nil, job) },
+                        onRetryUnconfirmed: { job in
+                            Task {
+                                do {
+                                    let confirmed = try await store.retryLaunchJob(id: job.id)
+                                    let pidText = confirmed.pid.map { "PID \($0)" } ?? ""
+                                    onMessage("Synced \(confirmed.name) \(pidText)".trimmingCharacters(in: .whitespaces))
+                                } catch {
+                                    onMessage(error.localizedDescription)
+                                }
+                            }
+                        },
+                        onStop: { job in jobPendingStop = job },
+                        onRemove: { job in store.removeJobRecord(id: job.id) },
+                        onClearFinished: { store.clearFinishedJobs(for: snapshot.id) }
+                    )
+                }
+
                 // Utilization history: the selected GPU, or the host average
                 if !snapshot.gpus.isEmpty {
                     // One reference time for both the sample window and the chart domain.
@@ -185,6 +228,43 @@ struct ServerDetailView: View {
             .padding(TBSpacing.xl)
         }
         .background(TBColors.background)
+        .confirmationDialog(
+            "Stop background job?",
+            isPresented: Binding(
+                get: { jobPendingStop != nil },
+                set: { if !$0 { jobPendingStop = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let job = jobPendingStop, let identity = job.processIdentity {
+                Button("Stop (SIGTERM)", role: .destructive) {
+                    Task {
+                        do {
+                            try await store.killProcess(identity: identity, signal: .term, on: snapshot.id)
+                            onMessage("Sent SIGTERM to PID \(identity.pid)")
+                        } catch {
+                            onMessage(error.localizedDescription)
+                        }
+                    }
+                }
+                Button("Force Kill (SIGKILL)", role: .destructive) {
+                    Task {
+                        do {
+                            try await store.killProcess(identity: identity, signal: .kill, on: snapshot.id)
+                            onMessage("Sent SIGKILL to PID \(identity.pid)")
+                        } catch {
+                            onMessage(error.localizedDescription)
+                        }
+                    }
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            if let job = jobPendingStop {
+                let targetScope = job.processGroupID != nil ? "process group \(job.pid ?? 0)" : "PID \(job.pid ?? 0)"
+                Text("Send a termination signal to \"\(job.name)\" (\(targetScope)) on \(snapshot.config.displayName).")
+            }
+        }
     }
 
     private var headerView: some View {

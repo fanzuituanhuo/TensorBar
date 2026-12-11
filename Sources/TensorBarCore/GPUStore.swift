@@ -12,8 +12,11 @@ public final class GPUStore {
     private static let showWelcomeOnLaunchStorageKey = "tensorbar.showWelcomeOnLaunch.v1"
     private static let watchSettingsStorageKey = "tensorbar.watch.v1"
     private static let watchHistoryStorageKey = "tensorbar.watch.history.v1"
+    private static let remoteJobsStorageKey = "tensorbar.remoteJobs.v1"
+    private static let remoteJobsExitRecheckMigrationKey = "tensorbar.remoteJobs.exitRecheckMigration.v2"
     private static let maxHistoryRetentionSeconds: TimeInterval = 24 * 60 * 60
     public static let maxWatchHistoryCount = 50
+    public static let maxRemoteJobsCount = 50
 
     public private(set) var snapshots: [ServerSnapshot] = []
     public private(set) var refreshIntervalSeconds: Int = 15
@@ -26,6 +29,8 @@ public final class GPUStore {
     public private(set) var watchHistory: [GPUWatchRecord] = []
     /// Alerts recorded since the history was last viewed.
     public private(set) var unreadWatchCount: Int = 0
+    /// Background `nohup` jobs launched from TensorBar, newest first.
+    public private(set) var remoteJobs: [RemoteJobRecord] = []
 
     /// Called on the main actor with alerts that should be shown as banners.
     /// Alerts produced during quiet hours are only recorded in `watchHistory`.
@@ -39,6 +44,7 @@ public final class GPUStore {
     var metricHistory: [UUID: [String: [GPUMetricSample]]] = [:]
 
     private let collector: any GPUCollector
+    private let remoteExecutor: any RemoteCommandExecutor
     private let userDefaults: UserDefaults
     private let sshPortResolver: @Sendable (String) async throws -> Int
     /// Effective ports learned while adding a server. Kept for cheap duplicate
@@ -47,9 +53,11 @@ public final class GPUStore {
     private var pollingTask: Task<Void, Never>?
     private var latestRequestGeneration: [UUID: UInt64] = [:]
     private var inFlightTasks: [UUID: Task<Void, Never>] = [:]
+    private var reconcilingJobIDs: Set<UUID> = []
 
     public init(
         collector: any GPUCollector = SSHGPUCollector(),
+        remoteExecutor: any RemoteCommandExecutor = SSHRemoteExecutor(),
         userDefaults: UserDefaults = .standard,
         sshHostsProvider: () -> [String] = { SSHConfigParser.loadLocalSSHHosts() },
         sshPortResolver: @escaping @Sendable (String) async throws -> Int = { host in
@@ -58,6 +66,7 @@ public final class GPUStore {
         clock: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.collector = collector
+        self.remoteExecutor = remoteExecutor
         self.userDefaults = userDefaults
         self.sshPortResolver = sshPortResolver
         self.clock = clock
@@ -222,6 +231,236 @@ public final class GPUStore {
     public func setShowWelcomeOnLaunch(_ enabled: Bool) {
         showWelcomeOnLaunch = enabled
         userDefaults.set(enabled, forKey: Self.showWelcomeOnLaunchStorageKey)
+    }
+
+    // MARK: - Remote Actions (Nohup Jobs, Logs, Process Control)
+
+    public func jobs(for serverID: UUID) -> [RemoteJobRecord] {
+        remoteJobs.filter { $0.serverID == serverID }
+    }
+
+    public func jobRecord(for serverID: UUID, matching process: GPUProcessInfo, hostBootID: String?) -> RemoteJobRecord? {
+        remoteJobs.first { $0.serverID == serverID && $0.matches(process: process, hostBootID: hostBootID) }
+    }
+
+    public func latestJobDefaults(for serverID: UUID) -> (workingDirectory: String, setupCommand: String) {
+        guard let latest = remoteJobs.first(where: { $0.serverID == serverID }) else {
+            return ("", "")
+        }
+        return (latest.workingDirectory, latest.setupCommand)
+    }
+
+    @discardableResult
+    public func launchNohupJob(_ request: RemoteJobRequest, on serverID: UUID) async throws -> RemoteJobRecord {
+        guard let server = snapshots.first(where: { $0.id == serverID })?.config else {
+            throw RemoteActionError.invalidHost
+        }
+        guard !request.command.isEmpty else {
+            throw RemoteActionError.emptyCommand
+        }
+
+        // Resolve log path deterministically before SSH so retries reuse the exact same ID & log file.
+        let resolvedLogPath = request.logPath.isEmpty
+            ? RemoteJobRequest.defaultLogPath(name: request.name, command: request.command, now: clock())
+            : request.logPath
+        var normalizedRequest = request
+        normalizedRequest.logPath = resolvedLogPath
+
+        if let existingIdx = remoteJobs.firstIndex(where: { $0.id == normalizedRequest.jobID }) {
+            let existing = remoteJobs[existingIdx]
+            guard existing.serverID == serverID else { throw RemoteActionError.invalidHost }
+            if existing.launchState == .confirmed { return existing }
+            guard existing.launchState != .launching else { throw RemoteActionError.jobLaunchInProgress }
+            normalizedRequest = existing.retryRequest()
+            remoteJobs[existingIdx].launchState = .launching
+            remoteJobs[existingIdx].lastError = nil
+        } else {
+            let pending = RemoteJobRecord(
+                id: normalizedRequest.jobID,
+                serverID: serverID,
+                pid: nil,
+                launchState: .launching,
+                lastError: nil,
+                name: normalizedRequest.displayName,
+                gpuIdentifiers: normalizedRequest.gpuIdentifiers,
+                gpuIndexes: normalizedRequest.gpuIndexes,
+                workingDirectory: normalizedRequest.workingDirectory,
+                setupCommand: normalizedRequest.setupCommand,
+                command: normalizedRequest.command,
+                logPath: resolvedLogPath,
+                startedAt: clock()
+            )
+            remoteJobs = Array(([pending] + remoteJobs).prefix(Self.maxRemoteJobsCount))
+        }
+        saveRemoteJobs()
+
+        do {
+            let result = try await remoteExecutor.launchNohupJob(normalizedRequest, on: server)
+            let confirmed = confirmJobRecord(id: normalizedRequest.jobID, result: result, fallbackLogPath: resolvedLogPath)
+            Task {
+                await refresh(serverID: serverID)
+            }
+            return confirmed
+        } catch {
+            if let remoteError = error as? RemoteActionError, remoteError.isDefinitePreLaunchFailure {
+                remoteJobs.removeAll { $0.id == normalizedRequest.jobID && $0.pid == nil }
+                saveRemoteJobs()
+            } else if let idx = remoteJobs.firstIndex(where: { $0.id == normalizedRequest.jobID }) {
+                remoteJobs[idx].launchState = .unconfirmed
+                remoteJobs[idx].lastError = error.localizedDescription
+                saveRemoteJobs()
+            }
+            throw error
+        }
+    }
+
+    @discardableResult
+    public func retryLaunchJob(id: UUID) async throws -> RemoteJobRecord {
+        guard let existing = remoteJobs.first(where: { $0.id == id }) else {
+            throw RemoteActionError.invalidHost
+        }
+        return try await launchNohupJob(existing.retryRequest(), on: existing.serverID)
+    }
+
+    /// Queries `~/.tensorbar/jobs/<jobID>.meta` + `.exit` on the remote host without starting a new process.
+    /// - For `.unconfirmed` jobs: recovers PID/identity if the host already started it.
+    /// - For confirmed jobs: checks the process group and reads the recorded exit code.
+    @discardableResult
+    public func reconcileJob(id: UUID) async throws -> RemoteJobRecord? {
+        guard let existing = remoteJobs.first(where: { $0.id == id }),
+              let server = snapshots.first(where: { $0.id == existing.serverID })?.config
+        else {
+            return nil
+        }
+        guard !reconcilingJobIDs.contains(id) else { return nil }
+        reconcilingJobIDs.insert(id)
+        defer { reconcilingJobIDs.remove(id) }
+
+        if existing.launchState == .unconfirmed {
+            guard let result = try await remoteExecutor.queryJobRecord(jobID: id, on: server) else {
+                return nil
+            }
+            let confirmed = confirmJobRecord(id: id, result: result, fallbackLogPath: existing.logPath)
+            Task {
+                await refresh(serverID: existing.serverID)
+            }
+            return confirmed
+        }
+
+        if existing.launchState == .confirmed && (existing.exitCode == nil || existing.groupToken != nil) {
+            let result = try await remoteExecutor.queryJobRecord(jobID: id, on: server)
+            if let idx = remoteJobs.firstIndex(where: { $0.id == id && $0.launchState == .confirmed }) {
+                if let result, result.pid == existing.pid {
+                    if result.groupToken == remoteJobs[idx].groupToken, remoteJobs[idx].groupIsRunning != false {
+                        remoteJobs[idx].groupIsRunning = result.groupIsRunning
+                    }
+                    if let code = result.exitCode {
+                        remoteJobs[idx].exitCode = code
+                        remoteJobs[idx].failureStage = result.failureStage
+                        remoteJobs[idx].finishedAt = result.finishedAt
+                    }
+                    if !result.logPath.isEmpty {
+                        remoteJobs[idx].logPath = result.logPath
+                    }
+                    if let pgid = result.processGroupID {
+                        remoteJobs[idx].processGroupID = pgid
+                    }
+                }
+                let snapshot = snapshots.first { $0.id == existing.serverID }
+                let noLongerRunning = snapshot.map { remoteJobs[idx].isRunning(in: $0) == false } ?? false
+                if remoteJobs[idx].groupIsRunning == false || remoteJobs[idx].exitCode != nil || noLongerRunning {
+                    remoteJobs[idx].outcomeChecked = true
+                }
+                saveRemoteJobs()
+                return remoteJobs[idx]
+            }
+        }
+        return existing
+    }
+
+    @discardableResult
+    public func reconcileUnconfirmedJob(id: UUID) async throws -> RemoteJobRecord? {
+        try await reconcileJob(id: id)
+    }
+
+    private func confirmJobRecord(
+        id: UUID,
+        result: RemoteJobLaunchResult,
+        fallbackLogPath: String
+    ) -> RemoteJobRecord {
+        let finalLogPath = result.logPath.isEmpty ? fallbackLogPath : result.logPath
+        if let idx = remoteJobs.firstIndex(where: { $0.id == id }) {
+            remoteJobs[idx].pid = result.pid
+            remoteJobs[idx].processGroupID = result.processGroupID
+            remoteJobs[idx].groupToken = result.groupToken
+            remoteJobs[idx].groupIsRunning = result.groupIsRunning
+            remoteJobs[idx].outcomeChecked = result.groupIsRunning == false
+            remoteJobs[idx].launchState = .confirmed
+            remoteJobs[idx].lastError = nil
+            remoteJobs[idx].bootID = result.bootID
+            remoteJobs[idx].procStartTicks = result.procStartTicks
+            remoteJobs[idx].startTimeToken = result.startTimeToken
+            remoteJobs[idx].logPath = finalLogPath
+            if let code = result.exitCode {
+                remoteJobs[idx].exitCode = code
+                remoteJobs[idx].failureStage = result.failureStage
+                remoteJobs[idx].finishedAt = result.finishedAt
+                remoteJobs[idx].outcomeChecked = true
+            }
+            saveRemoteJobs()
+            return remoteJobs[idx]
+        }
+        let fallback = RemoteJobRecord(
+            id: id,
+            serverID: snapshots.first?.id ?? UUID(),
+            pid: result.pid,
+            processGroupID: result.processGroupID,
+            launchState: .confirmed,
+            bootID: result.bootID,
+            procStartTicks: result.procStartTicks,
+            startTimeToken: result.startTimeToken,
+            exitCode: result.exitCode,
+            failureStage: result.failureStage,
+            groupToken: result.groupToken,
+            groupIsRunning: result.groupIsRunning,
+            finishedAt: result.finishedAt,
+            outcomeChecked: result.exitCode != nil || result.groupIsRunning == false,
+            name: "job",
+            command: "",
+            logPath: finalLogPath,
+            startedAt: clock()
+        )
+        return fallback
+    }
+
+    public func killProcess(identity: RemoteProcessIdentity, signal: RemoteProcessSignal, on serverID: UUID) async throws {
+        guard let server = snapshots.first(where: { $0.id == serverID })?.config else {
+            throw RemoteActionError.invalidHost
+        }
+        try await remoteExecutor.killProcess(identity: identity, signal: signal, on: server)
+        Task {
+            await refresh(serverID: serverID)
+        }
+    }
+
+    public func fetchJobLog(path: String, lines: Int = 120, on serverID: UUID) async throws -> String {
+        guard let server = snapshots.first(where: { $0.id == serverID })?.config else {
+            throw RemoteActionError.invalidHost
+        }
+        return try await remoteExecutor.fetchLogTail(path: path, lines: lines, on: server)
+    }
+
+    public func removeJobRecord(id: UUID) {
+        remoteJobs.removeAll { $0.id == id }
+        saveRemoteJobs()
+    }
+
+    public func clearFinishedJobs(for serverID: UUID) {
+        guard let snapshot = snapshots.first(where: { $0.id == serverID }) else { return }
+        remoteJobs.removeAll { job in
+            job.serverID == serverID && job.status(in: snapshot).isTerminal
+        }
+        saveRemoteJobs()
     }
 
     // MARK: - Polling Lifecycle
@@ -474,6 +713,10 @@ public final class GPUStore {
             next.rules.removeAll { $0.serverID == id }
             setWatchSettings(next)
         }
+        if remoteJobs.contains(where: { $0.serverID == id }) {
+            remoteJobs.removeAll { $0.serverID == id }
+            saveRemoteJobs()
+        }
         saveServers()
     }
 
@@ -521,6 +764,7 @@ public final class GPUStore {
             snapshots[idx].state = .connected
             recordHistory(sample, for: serverID)
             evaluateWatch(serverID: serverID, idx: idx)
+            reconcileUnconfirmedJobsInBackground(for: serverID)
         case .failure(let error):
             snapshots[idx].state = .error(
                 message: error.localizedDescription,
@@ -628,9 +872,70 @@ public final class GPUStore {
             watchHistory = Array(decoded.prefix(Self.maxWatchHistoryCount))
         }
 
+        if let data = userDefaults.data(forKey: Self.remoteJobsStorageKey),
+           let decoded = try? JSONDecoder().decode([RemoteJobRecord].self, from: data) {
+            remoteJobs = Array(decoded.prefix(Self.maxRemoteJobsCount)).map { job in
+                var copy = job
+                if copy.launchState == .launching {
+                    copy.launchState = .unconfirmed
+                    copy.lastError = copy.lastError ?? "应用退出前未收到远端启动确认"
+                }
+                return copy
+            }
+            healStaleJobOutcomesOnce()
+        }
+
         if let data = userDefaults.data(forKey: Self.serversStorageKey),
            let decoded = try? JSONDecoder().decode([ServerConfig].self, from: data) {
             snapshots = decoded.map { ServerSnapshot(config: $0) }
+        }
+    }
+
+    /// Recheck cached interruptions that may have been recorded after a failed exit-file read.
+    private func healStaleJobOutcomesOnce() {
+        guard !userDefaults.bool(forKey: Self.remoteJobsExitRecheckMigrationKey) else { return }
+        var didHeal = false
+        for idx in remoteJobs.indices where remoteJobs[idx].launchState == .confirmed
+            && remoteJobs[idx].exitCode == nil
+            && (remoteJobs[idx].outcomeChecked || remoteJobs[idx].groupIsRunning == false) {
+            if remoteJobs[idx].groupIsRunning == false {
+                remoteJobs[idx].groupIsRunning = nil
+            }
+            remoteJobs[idx].outcomeChecked = false
+            didHeal = true
+        }
+        if didHeal {
+            saveRemoteJobs()
+        }
+        userDefaults.set(true, forKey: Self.remoteJobsExitRecheckMigrationKey)
+    }
+
+    private func reconcileUnconfirmedJobsInBackground(for serverID: UUID) {
+        guard let snapshot = snapshots.first(where: { $0.id == serverID }) else { return }
+        let jobIDsToSync = remoteJobs
+            .filter { job in
+                guard job.serverID == serverID, !reconcilingJobIDs.contains(job.id) else { return false }
+                if job.launchState == .unconfirmed { return true }
+                guard job.launchState == .confirmed else { return false }
+                if job.groupToken != nil {
+                    return job.groupIsRunning != false &&
+                        (job.exitCode != nil || job.isLeaderRunning(in: snapshot) != true)
+                }
+                return job.exitCode == nil && !job.outcomeChecked && job.isRunning(in: snapshot) == false
+            }
+            .map(\.id)
+        guard !jobIDsToSync.isEmpty else { return }
+        for jobID in jobIDsToSync {
+            Task { [weak self] in
+                guard let self else { return }
+                _ = try? await self.reconcileJob(id: jobID)
+            }
+        }
+    }
+
+    private func saveRemoteJobs() {
+        if let data = try? JSONEncoder().encode(remoteJobs) {
+            userDefaults.set(data, forKey: Self.remoteJobsStorageKey)
         }
     }
 

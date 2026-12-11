@@ -24,8 +24,23 @@ struct WorkspaceView: View {
     @State private var searchText: String = ""
     @State private var toast: ToastMessage?
     @State private var isPresentingAddHost: Bool = false
+    @State private var launchJobContext: LaunchJobContext?
+    @State private var logViewerContext: LogViewerContext?
     @State private var hostWindow: NSWindow?
     @State private var isFullScreen: Bool = false
+
+    private struct LaunchJobContext: Identifiable {
+        let id = UUID()
+        let snapshot: ServerSnapshot
+        let initialGPUIndexes: Set<Int>?
+        let templateJob: RemoteJobRecord?
+    }
+
+    private struct LogViewerContext: Identifiable {
+        let id = UUID()
+        let snapshot: ServerSnapshot
+        let job: RemoteJobRecord
+    }
 
     var body: some View {
         NavigationSplitView {
@@ -68,6 +83,21 @@ struct WorkspaceView: View {
 
                 if let activeServer = activeServerSnapshot {
                     Button {
+                        let preselect: Set<Int>? = (selection == .server(activeServer.id))
+                            ? selectedGPUIndex.map { [$0] }
+                            : nil
+                        launchJobContext = LaunchJobContext(
+                            snapshot: activeServer,
+                            initialGPUIndexes: preselect,
+                            templateJob: nil
+                        )
+                    } label: {
+                        Label("Run Job", systemImage: "play.circle")
+                    }
+                    .help("Run a background nohup job on \(activeServer.config.displayName)")
+                    .disabled(activeServer.isStale)
+
+                    Button {
                         QuickSSHLauncher.openTerminalSSH(for: activeServer.config)
                     } label: {
                         Label("Connect SSH", systemImage: "terminal")
@@ -100,6 +130,26 @@ struct WorkspaceView: View {
                 navigate(to: added.id, gpuIndex: nil)
                 toast = ToastMessage("Added \(added.displayName)")
             }
+        }
+        .sheet(item: $launchJobContext) { context in
+            LaunchNohupJobSheet(
+                store: store,
+                snapshot: context.snapshot,
+                initialGPUIndexes: context.initialGPUIndexes,
+                templateJob: context.templateJob
+            ) { record in
+                let label = record.pid.map { "Started \(record.name) (PID \($0))" } ?? "Started \(record.name)"
+                toast = ToastMessage(label)
+            }
+        }
+        .sheet(item: $logViewerContext) { context in
+            JobLogViewerSheet(
+                store: store,
+                snapshot: context.snapshot,
+                job: context.job,
+                onCopy: showToast,
+                onKilled: showMessage
+            )
         }
         .onAppear {
             if case .overview = selection, store.servers.count == 1, let first = store.servers.first {
@@ -247,7 +297,18 @@ struct WorkspaceView: View {
                             selectedRange: $selectedRange,
                             searchText: searchText,
                             highlightedGPUIndexes: highlightedGPUIndexes,
-                            onCopy: showToast
+                            onCopy: showToast,
+                            onMessage: showMessage,
+                            onLaunchJob: { gpus, template in
+                                launchJobContext = LaunchJobContext(
+                                    snapshot: snapshot,
+                                    initialGPUIndexes: gpus,
+                                    templateJob: template
+                                )
+                            },
+                            onViewJobLog: { job in
+                                logViewerContext = LogViewerContext(snapshot: snapshot, job: job)
+                            }
                         )
                     } else {
                         overviewView
@@ -285,10 +346,15 @@ struct WorkspaceView: View {
         if let snapshot = activeServerSnapshot {
             // GPU and process selections belong to the selected server only.
             let isSelectedServer = selection == .server(snapshot.id)
+            let activeProcess = isSelectedServer ? snapshot.processes.first { $0.id == selectedProcessID } : nil
+            let matchedJob = activeProcess.flatMap {
+                store.jobRecord(for: snapshot.id, matching: $0, hostBootID: snapshot.lastSample?.hostBootID)
+            }
             ServerInspectorView(
                 snapshot: snapshot,
                 selectedGPU: isSelectedServer ? selectedGPU(in: snapshot) : nil,
-                selectedProcess: isSelectedServer ? snapshot.processes.first { $0.id == selectedProcessID } : nil,
+                selectedProcess: activeProcess,
+                matchedJob: matchedJob,
                 refreshIntervalSeconds: store.refreshIntervalSeconds,
                 onSelectHost: {
                     if isSelectedServer {
@@ -304,8 +370,22 @@ struct WorkspaceView: View {
                     selectedProcessID = process.id
                 },
                 onCopy: showToast,
+                onMessage: showMessage,
                 onRefresh: {
                     Task { await store.refresh(serverID: snapshot.id) }
+                },
+                onLaunchJob: { gpus in
+                    launchJobContext = LaunchJobContext(
+                        snapshot: snapshot,
+                        initialGPUIndexes: gpus,
+                        templateJob: nil
+                    )
+                },
+                onViewJobLog: { job in
+                    logViewerContext = LogViewerContext(snapshot: snapshot, job: job)
+                },
+                onKillProcess: { identity, signal in
+                    try await store.killProcess(identity: identity, signal: signal, on: snapshot.id)
                 }
             )
         } else {
@@ -406,5 +486,9 @@ struct WorkspaceView: View {
     private func showToast(_ text: String) {
         QuickSSHLauncher.copyToClipboard(text)
         toast = ToastMessage("Copied \(text)")
+    }
+
+    private func showMessage(_ text: String) {
+        toast = ToastMessage(text)
     }
 }

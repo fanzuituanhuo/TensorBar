@@ -189,7 +189,8 @@ struct NvidiaSMIParserTests {
             """
             let stubPS = """
             #!/bin/sh
-            echo "28491 alice"
+            echo "Sl 28491 alice 30 Fri Dec 11 14:40:12 2026 python"
+            echo "Z 28492 alice 30 Fri Dec 11 14:40:12 2026 [python] <defunct>"
             """
             let stubTimeout: String
             if let limit = timeoutSeconds {

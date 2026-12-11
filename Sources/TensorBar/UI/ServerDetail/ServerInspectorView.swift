@@ -7,12 +7,21 @@ struct ServerInspectorView: View {
     let snapshot: ServerSnapshot
     let selectedGPU: GPUInfo?
     let selectedProcess: GPUProcessInfo?
+    let matchedJob: RemoteJobRecord?
     let refreshIntervalSeconds: Int
     let onSelectHost: () -> Void
     let onSelectGPU: (Int) -> Void
     let onSelectProcess: (GPUProcessInfo) -> Void
     let onCopy: (String) -> Void
+    let onMessage: (String) -> Void
     let onRefresh: () -> Void
+    let onLaunchJob: (Set<Int>?) -> Void
+    let onViewJobLog: (RemoteJobRecord) -> Void
+    let onKillProcess: (RemoteProcessIdentity, RemoteProcessSignal) async throws -> Void
+
+    @State private var pendingKillSignal: RemoteProcessSignal?
+    @State private var isKillingProcess: Bool = false
+    @State private var killErrorMessage: String?
 
     private enum Context {
         case host, gpu, process
@@ -54,6 +63,30 @@ struct ServerInspectorView: View {
             }
         }
         .background(TBColors.background)
+        .onChange(of: selectedProcess?.id) { _, _ in
+            killErrorMessage = nil
+        }
+        .confirmationDialog(
+            pendingKillSignal == .kill
+                ? "Force kill PID \(selectedProcess?.pid ?? 0)?"
+                : "Stop PID \(selectedProcess?.pid ?? 0)?",
+            isPresented: Binding(
+                get: { pendingKillSignal != nil && selectedProcess != nil },
+                set: { if !$0 { pendingKillSignal = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let signal = pendingKillSignal, let process = selectedProcess {
+                Button(signal.label, role: .destructive) {
+                    performKill(process: process, signal: signal)
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            if let process = selectedProcess, let signal = pendingKillSignal {
+                Text("Send \(signal.rawValue) to \(process.displayName) (PID \(process.pid)) on \(snapshot.config.displayName).")
+            }
+        }
     }
 
     // MARK: - Context bar
@@ -252,6 +285,14 @@ struct ServerInspectorView: View {
         VStack(alignment: .leading, spacing: TBSpacing.sm) {
             sectionTitle("QUICK ACTIONS")
             VStack(spacing: TBSpacing.xs) {
+                actionButton(
+                    title: "Run Background Job (nohup)",
+                    subtitle: snapshot.isStale ? "Disabled while host is offline" : "Launch detached command with log capture",
+                    icon: "play.fill",
+                    isDisabled: snapshot.isStale
+                ) {
+                    onLaunchJob(nil)
+                }
                 if let freeCmd = snapshot.cudaVisibleDevicesCommand {
                     actionButton(title: "Copy All Available GPUs", subtitle: freeCmd, icon: "sparkles") {
                         onCopy(freeCmd)
@@ -419,6 +460,15 @@ struct ServerInspectorView: View {
 
             VStack(spacing: TBSpacing.xs) {
                 actionButton(
+                    title: "Run Job on GPU \(gpu.index)",
+                    subtitle: snapshot.isStale ? "Disabled while host is offline" : "nohup with CUDA_VISIBLE_DEVICES=\(gpu.index)",
+                    icon: "play.fill",
+                    isDisabled: snapshot.isStale
+                ) {
+                    onLaunchJob([gpu.index])
+                }
+
+                actionButton(
                     title: "Copy GPU \(gpu.index) Env",
                     subtitle: snapshot.isStale ? "Disabled while host is offline" : gpu.cudaVisibleDevicesCommand,
                     icon: "doc.on.doc",
@@ -504,6 +554,93 @@ struct ServerInspectorView: View {
                 Text("Secret-looking values are masked.")
                     .font(TBTypography.micro)
                     .foregroundStyle(TBColors.textTertiary)
+            }
+
+            VStack(alignment: .leading, spacing: TBSpacing.sm) {
+                sectionTitle("ACTIONS")
+
+                if let matchedJob {
+                    Button {
+                        onViewJobLog(matchedJob)
+                    } label: {
+                        Label("View Job Log", systemImage: "doc.text")
+                            .font(TBTypography.caption)
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+
+                let canVerifyIdentity = process.startTimeToken != nil
+
+                HStack(spacing: TBSpacing.xs) {
+                    Button(role: .destructive) {
+                        pendingKillSignal = .term
+                    } label: {
+                        Label("Stop (TERM)", systemImage: "stop.circle")
+                            .font(TBTypography.caption)
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(snapshot.isStale || isKillingProcess || !canVerifyIdentity)
+
+                    Button(role: .destructive) {
+                        pendingKillSignal = .kill
+                    } label: {
+                        Label("Kill (-9)", systemImage: "xmark.octagon")
+                            .font(TBTypography.caption)
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(snapshot.isStale || isKillingProcess || !canVerifyIdentity)
+                }
+
+                if isKillingProcess {
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.small)
+                        Text("Sending signal…")
+                            .font(TBTypography.micro)
+                            .foregroundStyle(TBColors.textSecondary)
+                    }
+                }
+
+                if let killErrorMessage {
+                    Text(killErrorMessage)
+                        .font(TBTypography.micro)
+                        .foregroundStyle(TBColors.critical)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else if !canVerifyIdentity {
+                    Text("Process start time unavailable on this host — stopping is disabled to prevent PID reuse mismatches.")
+                        .font(TBTypography.micro)
+                        .foregroundStyle(TBColors.textTertiary)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else if process.isOwnedByLoginUser == false {
+                    Text("Owned by \(process.username ?? "another user") — stopping may fail without permissions.")
+                        .font(TBTypography.micro)
+                        .foregroundStyle(TBColors.textTertiary)
+                }
+            }
+        }
+    }
+
+    private func performKill(process: GPUProcessInfo, signal: RemoteProcessSignal) {
+        killErrorMessage = nil
+        isKillingProcess = true
+        let identity = RemoteProcessIdentity(
+            pid: process.pid,
+            bootID: snapshot.lastSample?.hostBootID,
+            procStartTicks: nil,
+            startTimeToken: process.startTimeToken
+        )
+        Task {
+            defer { isKillingProcess = false }
+            do {
+                try await onKillProcess(identity, signal)
+                onMessage("Sent \(signal.rawValue) to PID \(process.pid)")
+            } catch {
+                killErrorMessage = error.localizedDescription
             }
         }
     }
