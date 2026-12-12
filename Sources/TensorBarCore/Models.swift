@@ -563,3 +563,47 @@ public enum AppTheme: String, CaseIterable, Identifiable, Sendable, Codable {
         }
     }
 }
+
+/// Stable GPU selection keyed by `GPUInfo.cudaDeviceIdentifier` (UUID when available).
+public enum GPUDeviceSelection {
+    public struct Reconciliation: Sendable, Equatable {
+        public let selectedIDs: Set<String>
+        public let matchedIndexes: Set<Int>
+        public let didInvalidate: Bool
+    }
+
+    public static func toggle(selectedIDs: Set<String>, deviceID: String, multiSelect: Bool) -> Set<String> {
+        var next = selectedIDs
+        if multiSelect {
+            if next.contains(deviceID) {
+                next.remove(deviceID)
+            } else {
+                next.insert(deviceID)
+            }
+        } else {
+            if next == [deviceID] {
+                next.removeAll()
+            } else {
+                next = [deviceID]
+            }
+        }
+        return next
+    }
+
+    /// Re-maps selected device identifiers to the current GPU indexes.
+    /// If any selected device disappeared or was replaced, clears the selection and sets `didInvalidate`.
+    public static func reconcile(selectedIDs: Set<String>, gpus: [GPUInfo]) -> Reconciliation {
+        guard !selectedIDs.isEmpty else {
+            return Reconciliation(selectedIDs: [], matchedIndexes: [], didInvalidate: false)
+        }
+        let matched = gpus.filter { selectedIDs.contains($0.cudaDeviceIdentifier) }
+        if matched.count != selectedIDs.count {
+            return Reconciliation(selectedIDs: [], matchedIndexes: [], didInvalidate: true)
+        }
+        return Reconciliation(
+            selectedIDs: selectedIDs,
+            matchedIndexes: Set(matched.map(\.index)),
+            didInvalidate: false
+        )
+    }
+}

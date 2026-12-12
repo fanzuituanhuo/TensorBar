@@ -239,6 +239,25 @@ public final class GPUStore {
         remoteJobs.filter { $0.serverID == serverID }
     }
 
+    /// Jobs submitted with exactly this working directory, newest first. `~/…` aliases or symlinked
+    /// spellings of the same folder are not matched; they remain visible in the host job list.
+    public func jobs(for serverID: UUID, workingDirectory: String) -> [RemoteJobRecord] {
+        let target = Self.normalizedDirectory(workingDirectory)
+        guard !target.isEmpty else { return [] }
+        return remoteJobs
+            .filter { $0.serverID == serverID && Self.normalizedDirectory($0.workingDirectory) == target }
+            .sorted { $0.startedAt > $1.startedAt }
+    }
+
+    private static func normalizedDirectory(_ path: String) -> String {
+        var normalized = path.trimmingCharacters(in: .newlines)
+        if normalized.trimmingCharacters(in: .whitespaces).isEmpty { return "" }
+        while normalized.count > 1, normalized.hasSuffix("/") {
+            normalized.removeLast()
+        }
+        return normalized
+    }
+
     public func jobRecord(for serverID: UUID, matching process: GPUProcessInfo, hostBootID: String?) -> RemoteJobRecord? {
         remoteJobs.first { $0.serverID == serverID && $0.matches(process: process, hostBootID: hostBootID) }
     }
@@ -803,6 +822,11 @@ public final class GPUStore {
         if let data = try? JSONEncoder().encode(watchHistory) {
             userDefaults.set(data, forKey: Self.watchHistoryStorageKey)
         }
+    }
+
+    func seedDemoJobs(_ jobs: [RemoteJobRecord]) {
+        remoteJobs = Array(jobs.prefix(Self.maxRemoteJobsCount))
+        saveRemoteJobs()
     }
 
     func applyDemoSnapshots(_ items: [(ServerConfig, ServerSample)]) {

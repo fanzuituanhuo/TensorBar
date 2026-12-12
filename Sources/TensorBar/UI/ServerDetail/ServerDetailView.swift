@@ -13,6 +13,7 @@ struct ServerDetailView: View {
     let onMessage: (String) -> Void
     let onLaunchJob: (Set<Int>?, RemoteJobRecord?) -> Void
     let onViewJobLog: (RemoteJobRecord) -> Void
+    let onBrowseProjects: () -> Void
 
     @AppStorage("tensorbar.gpuHistoryExpanded") private var isHistoryExpanded = true
     @State private var jobPendingStop: RemoteJobRecord?
@@ -286,6 +287,16 @@ struct ServerDetailView: View {
             }
 
             Spacer()
+
+            Button {
+                onBrowseProjects()
+            } label: {
+                Label("Browse Projects", systemImage: "folder")
+                    .font(TBTypography.caption)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .help("Browse folders on \(snapshot.config.displayName) and start runs from a project")
 
             StatusIndicator(
                 tone: snapshot.isStale ? .offline : (snapshot.state.isConnected ? .online : .loading),

@@ -135,7 +135,8 @@ public struct RemoteJobRequest: Sendable, Equatable {
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
         self.gpuIndexes = gpuIndexes
-        self.workingDirectory = workingDirectory.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanedWorkingDir = workingDirectory.trimmingCharacters(in: .newlines)
+        self.workingDirectory = cleanedWorkingDir.trimmingCharacters(in: .whitespaces).isEmpty ? "" : cleanedWorkingDir
         self.setupCommand = setupCommand.trimmingCharacters(in: .whitespacesAndNewlines)
         self.command = command.trimmingCharacters(in: .whitespacesAndNewlines)
         self.logPath = logPath.trimmingCharacters(in: .whitespacesAndNewlines)

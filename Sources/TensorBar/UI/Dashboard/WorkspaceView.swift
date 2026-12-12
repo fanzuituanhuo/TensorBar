@@ -3,6 +3,7 @@ import TensorBarCore
 
 enum SidebarSelection: Hashable {
     case overview
+    case projects
     case alerts
     case server(UUID)
     case settings
@@ -10,6 +11,7 @@ enum SidebarSelection: Hashable {
 
 struct WorkspaceView: View {
     let store: GPUStore
+    let projects: ProjectStore
     private let notifier = WatchNotifier.shared
 
     @State private var selection: SidebarSelection? = .overview
@@ -18,10 +20,16 @@ struct WorkspaceView: View {
     /// GPU to select once a pending sidebar change lands; `onChange(of: selection)` would otherwise reset it.
     @State private var pendingGPUIndex: Int??
     @State private var selectedProcessID: String?
+    /// Stores `GPUInfo.cudaDeviceIdentifier` (UUID when available) so device reordering never preselects the wrong card.
+    @State private var projectSelectedGPUIDs: Set<String> = []
+    @State private var selectedAlertID: UUID?
+    @State private var isInspectorPresented: Bool = true
     @State private var highlightedGPUIndexes: Set<Int> = []
     @State private var highlightTask: Task<Void, Never>?
     @State private var selectedRange: ChartTimeRange = .oneHour
     @State private var searchText: String = ""
+    /// Kept apart from the GPU filter so switching pages restores each search.
+    @State private var projectSearchText: String = ""
     @State private var toast: ToastMessage?
     @State private var isPresentingAddHost: Bool = false
     @State private var launchJobContext: LaunchJobContext?
@@ -34,6 +42,7 @@ struct WorkspaceView: View {
         let snapshot: ServerSnapshot
         let initialGPUIndexes: Set<Int>?
         let templateJob: RemoteJobRecord?
+        var projectDraft: ProjectRunDraft? = nil
     }
 
     private struct LogViewerContext: Identifiable {
@@ -46,14 +55,15 @@ struct WorkspaceView: View {
         NavigationSplitView {
             sidebarView
                 .navigationSplitViewColumnWidth(min: 190, ideal: 220, max: 280)
-        } content: {
+        } detail: {
             centerContentView
                 .navigationSplitViewColumnWidth(min: 460, ideal: 680)
-        } detail: {
-            inspectorColumnView
-                .navigationSplitViewColumnWidth(min: 250, ideal: 290, max: 360)
         }
         .navigationSplitViewStyle(.balanced)
+        .inspector(isPresented: $isInspectorPresented) {
+            inspectorColumnView
+                .inspectorColumnWidth(min: 250, ideal: 290, max: 360)
+        }
         .background(TBColors.background)
         .background(
             WindowFullScreenConfigurator(
@@ -65,37 +75,71 @@ struct WorkspaceView: View {
                 }
             )
         )
-        .searchable(text: $searchText, placement: .toolbar, prompt: "Filter hosts or GPUs")
+        .searchable(
+            text: isProjectsPage ? $projectSearchText : $searchText,
+            placement: .toolbar,
+            prompt: isProjectsPage ? "搜索已加载文件" : "Filter hosts or GPUs"
+        )
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
-                Button {
-                    Task { await store.refreshAll() }
-                } label: {
-                    if store.isRefreshing {
-                        ProgressView().controlSize(.small)
-                    } else {
-                        Label("Refresh", systemImage: "arrow.clockwise")
+                if isProjectsPage {
+                    Button {
+                        projects.refresh()
+                    } label: {
+                        if projects.isLoadingRoot {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Label("Refresh", systemImage: "arrow.clockwise")
+                        }
                     }
+                    .help("Refresh the current directory (⌘R)")
+                    .keyboardShortcut("r", modifiers: .command)
+                    .disabled(projects.activeServerID == nil)
+                } else {
+                    Button {
+                        Task { await store.refreshAll() }
+                    } label: {
+                        if store.isRefreshing {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Label("Refresh", systemImage: "arrow.clockwise")
+                        }
+                    }
+                    .help("Refresh all hosts (⌘R)")
+                    .keyboardShortcut("r", modifiers: .command)
+                    .disabled(store.isRefreshing || store.enabledSnapshots.isEmpty)
                 }
-                .help("Refresh all hosts (⌘R)")
-                .keyboardShortcut("r", modifiers: .command)
-                .disabled(store.isRefreshing || store.enabledSnapshots.isEmpty)
+
+                if isProjectsPage {
+                    let target = projects.activeServer?.displayName ?? "host"
+                    Button {
+                        openProjectRun()
+                    } label: {
+                        Label("New Run on \(target)", systemImage: "play.circle")
+                    }
+                    .help(projects.projectRoot == nil
+                        ? "Open a project first"
+                        : "Start a background run from \(projects.projectRoot ?? "") on \(target)")
+                    .disabled(projectRunSnapshot == nil)
+                }
 
                 if let activeServer = activeServerSnapshot {
-                    Button {
-                        let preselect: Set<Int>? = (selection == .server(activeServer.id))
-                            ? selectedGPUIndex.map { [$0] }
-                            : nil
-                        launchJobContext = LaunchJobContext(
-                            snapshot: activeServer,
-                            initialGPUIndexes: preselect,
-                            templateJob: nil
-                        )
-                    } label: {
-                        Label("Run Job", systemImage: "play.circle")
+                    if !isProjectsPage {
+                        Button {
+                            let preselect: Set<Int>? = (selection == .server(activeServer.id))
+                                ? selectedGPUIndex.map { [$0] }
+                                : nil
+                            launchJobContext = LaunchJobContext(
+                                snapshot: activeServer,
+                                initialGPUIndexes: preselect,
+                                templateJob: nil
+                            )
+                        } label: {
+                            Label("Run Job", systemImage: "play.circle")
+                        }
+                        .help("Run a background nohup job on \(activeServer.config.displayName)")
+                        .disabled(activeServer.isStale)
                     }
-                    .help("Run a background nohup job on \(activeServer.config.displayName)")
-                    .disabled(activeServer.isStale)
 
                     Button {
                         QuickSSHLauncher.openTerminalSSH(for: activeServer.config)
@@ -136,7 +180,8 @@ struct WorkspaceView: View {
                 store: store,
                 snapshot: context.snapshot,
                 initialGPUIndexes: context.initialGPUIndexes,
-                templateJob: context.templateJob
+                templateJob: context.templateJob,
+                projectDraft: context.projectDraft
             ) { record in
                 let label = record.pid.map { "Started \(record.name) (PID \($0))" } ?? "Started \(record.name)"
                 toast = ToastMessage(label)
@@ -159,14 +204,37 @@ struct WorkspaceView: View {
                 handle(request)
             }
         }
+        .onChange(of: store.servers, initial: true) { _, servers in
+            if projects.activationError != nil {
+                projects.retryActivation(servers: servers)
+            } else {
+                projects.reconcile(servers: servers)
+            }
+            if isProjectsPage { activateDefaultProjectHost() }
+        }
         .onChange(of: notifier.pendingNavigation) { _, request in
             if let request { handle(request) }
         }
-        .onChange(of: selection) { _, newValue in
+        .onChange(of: selection, initial: true) { _, newValue in
             selectedProcessID = nil
             selectedGPUIndex = pendingGPUIndex ?? nil
             pendingGPUIndex = nil
+            if newValue != .alerts { selectedAlertID = nil }
+            isInspectorPresented = (newValue != .settings)
             if newValue == .alerts { store.markWatchHistorySeen() }
+            if newValue == .projects { activateDefaultProjectHost() }
+        }
+        .onChange(of: projects.activeServerID) { _, _ in
+            projectSelectedGPUIDs = []
+        }
+        .onChange(of: activeProjectGPUIdentifiers) { _, newIDs in
+            guard !projectSelectedGPUIDs.isEmpty, let newIDs, !newIDs.isEmpty else { return }
+            if !projectSelectedGPUIDs.isSubset(of: newIDs) {
+                projectSelectedGPUIDs = []
+                if let hostName = projects.activeServer?.displayName {
+                    toast = ToastMessage("GPU devices changed on \(hostName); selection cleared")
+                }
+            }
         }
         .onChange(of: store.watchHistory.first?.id) { _, _ in
             if selection == .alerts { store.markWatchHistorySeen() }
@@ -215,6 +283,10 @@ struct WorkspaceView: View {
             Section("WORKSPACE") {
                 NavigationLink(value: SidebarSelection.overview) {
                     Label("Overview", systemImage: "square.grid.2x2")
+                        .font(TBTypography.body)
+                }
+                NavigationLink(value: SidebarSelection.projects) {
+                    Label("Projects", systemImage: "folder")
                         .font(TBTypography.body)
                 }
                 NavigationLink(value: SidebarSelection.alerts) {
@@ -281,9 +353,23 @@ struct WorkspaceView: View {
                 switch selection ?? .overview {
                 case .overview:
                     overviewView
+                case .projects:
+                    ProjectsView(
+                        store: store,
+                        projects: projects,
+                        searchText: projectSearchText,
+                        selectedGPUIDs: projectSelectedGPUIDs,
+                        onNewRun: { draft in openProjectRun(draft) },
+                        onViewJobLog: { snapshot, job in
+                            logViewerContext = LogViewerContext(snapshot: snapshot, job: job)
+                        },
+                        onCopy: showToast,
+                        onAddHost: { isPresentingAddHost = true }
+                    )
                 case .alerts:
                     WatchHistoryView(
                         store: store,
+                        selectedAlertID: $selectedAlertID,
                         onOpen: { open($0.target) },
                         onOpenSettings: { selection = .settings }
                     )
@@ -308,7 +394,8 @@ struct WorkspaceView: View {
                             },
                             onViewJobLog: { job in
                                 logViewerContext = LogViewerContext(snapshot: snapshot, job: job)
-                            }
+                            },
+                            onBrowseProjects: { openProjects(serverID: snapshot.id) }
                         )
                     } else {
                         overviewView
@@ -343,67 +430,100 @@ struct WorkspaceView: View {
 
     @ViewBuilder
     private var inspectorColumnView: some View {
-        if let snapshot = activeServerSnapshot {
-            // GPU and process selections belong to the selected server only.
-            let isSelectedServer = selection == .server(snapshot.id)
-            let activeProcess = isSelectedServer ? snapshot.processes.first { $0.id == selectedProcessID } : nil
-            let matchedJob = activeProcess.flatMap {
-                store.jobRecord(for: snapshot.id, matching: $0, hostBootID: snapshot.lastSample?.hostBootID)
-            }
-            ServerInspectorView(
-                snapshot: snapshot,
-                selectedGPU: isSelectedServer ? selectedGPU(in: snapshot) : nil,
-                selectedProcess: activeProcess,
-                matchedJob: matchedJob,
-                refreshIntervalSeconds: store.refreshIntervalSeconds,
-                onSelectHost: {
-                    if isSelectedServer {
-                        selectedGPUIndex = nil
-                        selectedProcessID = nil
-                    } else {
-                        navigate(to: snapshot.id, gpuIndex: nil)
+        switch selection ?? .overview {
+        case .projects:
+            CompactGPUOverview(
+                snapshot: activeServerSnapshot,
+                selectedGPUIDs: $projectSelectedGPUIDs,
+                onInspectGPU: { index in
+                    if let serverID = projects.activeServerID {
+                        navigate(to: serverID, gpuIndex: index)
                     }
                 },
-                onSelectGPU: { index in navigate(to: snapshot.id, gpuIndex: index) },
-                onSelectProcess: { process in
-                    navigate(to: snapshot.id, gpuIndex: process.gpuIndex)
-                    selectedProcessID = process.id
+                onViewServerDetails: { serverID in
+                    navigate(to: serverID, gpuIndex: nil)
                 },
-                onCopy: showToast,
-                onMessage: showMessage,
-                onRefresh: {
-                    Task { await store.refresh(serverID: snapshot.id) }
-                },
-                onLaunchJob: { gpus in
-                    launchJobContext = LaunchJobContext(
-                        snapshot: snapshot,
-                        initialGPUIndexes: gpus,
-                        templateJob: nil
-                    )
-                },
-                onViewJobLog: { job in
-                    logViewerContext = LogViewerContext(snapshot: snapshot, job: job)
-                },
-                onKillProcess: { identity, signal in
-                    try await store.killProcess(identity: identity, signal: signal, on: snapshot.id)
+                onRefresh: { serverID in
+                    Task { await store.refresh(serverID: serverID) }
                 }
             )
-        } else {
-            VStack(spacing: TBSpacing.sm) {
-                Image(systemName: "cpu")
-                    .font(.system(size: 24))
-                    .foregroundStyle(TBColors.textTertiary)
-                Text("Select a server or GPU")
-                    .font(TBTypography.cardTitle)
-                    .foregroundStyle(TBColors.textSecondary)
-                Text("Detailed telemetry, VRAM usage, and quick CUDA commands appear here.")
-                    .font(TBTypography.caption)
-                    .foregroundStyle(TBColors.textTertiary)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, TBSpacing.lg)
+        case .alerts:
+            AlertInspectorView(
+                store: store,
+                selectedAlert: store.watchHistory.first { $0.id == selectedAlertID },
+                onOpenTarget: { open($0) },
+                onOpenSettings: { selection = .settings },
+                onClearSelection: { selectedAlertID = nil }
+            )
+        case .settings:
+            EmptyView()
+        case .overview, .server:
+            if let snapshot = activeServerSnapshot {
+                // GPU and process selections belong to the selected server only.
+                let isSelectedServer = selection == .server(snapshot.id)
+                let activeProcess = isSelectedServer ? snapshot.processes.first { $0.id == selectedProcessID } : nil
+                let matchedJob = activeProcess.flatMap {
+                    store.jobRecord(for: snapshot.id, matching: $0, hostBootID: snapshot.lastSample?.hostBootID)
+                }
+                let runningJobs = store.jobs(for: snapshot.id).filter { $0.status(in: snapshot) == .running }
+                let recentAlerts = store.watchHistory.filter { $0.serverID == snapshot.id }
+                ServerInspectorView(
+                    snapshot: snapshot,
+                    selectedGPU: isSelectedServer ? selectedGPU(in: snapshot) : nil,
+                    selectedProcess: activeProcess,
+                    matchedJob: matchedJob,
+                    runningJobs: runningJobs,
+                    recentAlerts: recentAlerts,
+                    refreshIntervalSeconds: store.refreshIntervalSeconds,
+                    onSelectHost: {
+                        if isSelectedServer {
+                            selectedGPUIndex = nil
+                            selectedProcessID = nil
+                        } else {
+                            navigate(to: snapshot.id, gpuIndex: nil)
+                        }
+                    },
+                    onSelectGPU: { index in navigate(to: snapshot.id, gpuIndex: index) },
+                    onSelectProcess: { process in
+                        navigate(to: snapshot.id, gpuIndex: process.gpuIndex)
+                        selectedProcessID = process.id
+                    },
+                    onCopy: showToast,
+                    onMessage: showMessage,
+                    onRefresh: {
+                        Task { await store.refresh(serverID: snapshot.id) }
+                    },
+                    onLaunchJob: { gpus in
+                        launchJobContext = LaunchJobContext(
+                            snapshot: snapshot,
+                            initialGPUIndexes: gpus,
+                            templateJob: nil
+                        )
+                    },
+                    onViewJobLog: { job in
+                        logViewerContext = LogViewerContext(snapshot: snapshot, job: job)
+                    },
+                    onKillProcess: { identity, signal in
+                        try await store.killProcess(identity: identity, signal: signal, on: snapshot.id)
+                    }
+                )
+            } else {
+                VStack(spacing: TBSpacing.sm) {
+                    Image(systemName: "cpu")
+                        .font(.system(size: 24))
+                        .foregroundStyle(TBColors.textTertiary)
+                    Text("Select a server or GPU")
+                        .font(TBTypography.cardTitle)
+                        .foregroundStyle(TBColors.textSecondary)
+                    Text("Detailed telemetry, VRAM usage, and quick CUDA commands appear here.")
+                        .font(TBTypography.caption)
+                        .foregroundStyle(TBColors.textTertiary)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, TBSpacing.lg)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(TBColors.background)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(TBColors.background)
         }
     }
 
@@ -452,7 +572,73 @@ struct WorkspaceView: View {
         if case .server(let id) = selection {
             return store.snapshots.first(where: { $0.id == id })
         }
+        if isProjectsPage {
+            return projects.activeServerID.flatMap { id in store.snapshots.first { $0.id == id } }
+        }
         return store.enabledSnapshots.first
+    }
+
+    private var isProjectsPage: Bool {
+        selection == .projects
+    }
+
+    private var activeProjectGPUIdentifiers: Set<String>? {
+        guard let id = projects.activeServerID,
+              let snapshot = store.snapshots.first(where: { $0.id == id }),
+              !snapshot.isStale
+        else { return nil }
+        return Set(snapshot.gpus.map(\.cudaDeviceIdentifier))
+    }
+
+    /// Snapshot a project run would target; `nil` while no project is open, directory failed to load, or GPU data is unusable.
+    private var projectRunSnapshot: ServerSnapshot? {
+        guard projects.isProjectDirectoryReadable,
+              let id = projects.activeServerID,
+              let snapshot = store.snapshots.first(where: { $0.id == id }),
+              snapshot.config.isEnabled, !snapshot.isStale, snapshot.lastSample != nil
+        else { return nil }
+        return snapshot
+    }
+
+    private func openProjects(serverID: UUID?) {
+        if let serverID {
+            projects.activate(serverID: serverID)
+        }
+        selection = .projects
+    }
+
+    /// Restores the last valid host; with several hosts and no history the page asks the user to choose.
+    private func activateDefaultProjectHost() {
+        guard projects.activeServer == nil else { return }
+        if let last = projects.lastServerID {
+            projects.activate(serverID: last)
+        } else if store.servers.count == 1, let only = store.servers.first {
+            projects.activate(serverID: only.id)
+        }
+    }
+
+    private func openProjectRun(_ draft: ProjectRunDraft? = nil) {
+        guard let draft = draft ?? projects.makeRunDraft() else { return }
+        guard let snapshot = store.snapshots.first(where: { $0.id == draft.serverID }) else {
+            toast = ToastMessage("That host is no longer configured")
+            return
+        }
+        guard !snapshot.isStale, snapshot.lastSample != nil else {
+            toast = ToastMessage("GPU data for \(snapshot.config.displayName) is outdated; refresh before starting a run")
+            return
+        }
+        let result = GPUDeviceSelection.reconcile(selectedIDs: projectSelectedGPUIDs, gpus: snapshot.gpus)
+        if result.didInvalidate {
+            projectSelectedGPUIDs = result.selectedIDs
+            toast = ToastMessage("GPU devices changed on \(snapshot.config.displayName); please select GPUs again")
+            return
+        }
+        launchJobContext = LaunchJobContext(
+            snapshot: snapshot,
+            initialGPUIndexes: result.matchedIndexes.isEmpty ? nil : result.matchedIndexes,
+            templateJob: nil,
+            projectDraft: draft
+        )
     }
 
     private func selectedGPU(in snapshot: ServerSnapshot) -> GPUInfo? {

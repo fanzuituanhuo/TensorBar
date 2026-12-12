@@ -122,6 +122,7 @@ extension GPUStore {
 
         let store = GPUStore(
             collector: DemoGPUCollector(servers: servers),
+            remoteExecutor: DemoRemoteExecutor(),
             userDefaults: defaults,
             sshHostsProvider: { [] },
             sshPortResolver: { _ in 22 }
@@ -131,6 +132,7 @@ extension GPUStore {
         store.applyDemoSnapshots(items)
         store.seedDemoHistory()
         store.seedDemoWatchHistory()
+        store.seedDemoProjectJobs()
         return store
     }
 

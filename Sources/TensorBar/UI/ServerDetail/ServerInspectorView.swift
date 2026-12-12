@@ -8,6 +8,8 @@ struct ServerInspectorView: View {
     let selectedGPU: GPUInfo?
     let selectedProcess: GPUProcessInfo?
     let matchedJob: RemoteJobRecord?
+    var runningJobs: [RemoteJobRecord] = []
+    var recentAlerts: [GPUWatchRecord] = []
     let refreshIntervalSeconds: Int
     let onSelectHost: () -> Void
     let onSelectGPU: (Int) -> Void
@@ -43,6 +45,8 @@ struct ServerInspectorView: View {
                     case .host:
                         hostHeader
                         hostSummarySection
+                        hostRunningJobsSection
+                        hostRecentAlertsSection
                         hostGPUListSection
                         hostQuickActionsSection
                         connectionSection
@@ -241,6 +245,74 @@ struct ServerInspectorView: View {
         let total = Set(snapshot.processes.map(\.pid)).count
         let mine = Set(snapshot.processes.filter { $0.isOwnedByLoginUser == true }.map(\.pid)).count
         return mine > 0 ? "\(total) · \(mine) mine" : "\(total)"
+    }
+
+    @ViewBuilder
+    private var hostRunningJobsSection: some View {
+        if !runningJobs.isEmpty {
+            section("RUNNING JOBS") {
+                ForEach(Array(runningJobs.prefix(5).enumerated()), id: \.element.id) { offset, job in
+                    if offset > 0 { rowDivider }
+                    Button {
+                        onViewJobLog(job)
+                    } label: {
+                        HStack(spacing: TBSpacing.sm) {
+                            Circle()
+                                .fill(TBColors.available)
+                                .frame(width: 6, height: 6)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(job.name)
+                                    .font(TBTypography.caption)
+                                    .foregroundStyle(TBColors.textPrimary)
+                                    .lineLimit(1)
+                                Text(QuickSSHLauncher.relativeTimeString(from: job.startedAt))
+                                    .font(TBTypography.micro)
+                                    .foregroundStyle(TBColors.textTertiary)
+                            }
+                            Spacer()
+                            Image(systemName: "doc.text")
+                                .font(.system(size: 10))
+                                .foregroundStyle(TBColors.accent)
+                        }
+                        .padding(.horizontal, TBSpacing.md)
+                        .padding(.vertical, 6)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("View job log")
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var hostRecentAlertsSection: some View {
+        if !recentAlerts.isEmpty {
+            section("RECENT ALERTS") {
+                ForEach(Array(recentAlerts.prefix(3).enumerated()), id: \.element.id) { offset, alert in
+                    if offset > 0 { rowDivider }
+                    HStack(alignment: .top, spacing: TBSpacing.sm) {
+                        Image(systemName: alert.kind.iconName)
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(alert.kind.tint)
+                            .frame(width: 14)
+                            .padding(.top, 1)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(alert.title)
+                                .font(TBTypography.caption)
+                                .foregroundStyle(TBColors.textPrimary)
+                                .lineLimit(1)
+                            Text(QuickSSHLauncher.relativeTimeString(from: alert.date))
+                                .font(TBTypography.micro)
+                                .foregroundStyle(TBColors.textTertiary)
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, TBSpacing.md)
+                    .padding(.vertical, 6)
+                }
+            }
+        }
     }
 
     @ViewBuilder

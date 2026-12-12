@@ -4,6 +4,7 @@ import TensorBarCore
 /// Recent GPU Watch alerts, including ones silenced by quiet hours.
 struct WatchHistoryView: View {
     let store: GPUStore
+    @Binding var selectedAlertID: UUID?
     let onOpen: (GPUWatchRecord) -> Void
     let onOpenSettings: () -> Void
 
@@ -35,7 +36,10 @@ struct WatchHistoryView: View {
         }
         .background(TBColors.background)
         .confirmationDialog("Clear all recent alerts?", isPresented: $isConfirmingClear) {
-            Button("Clear Alerts", role: .destructive) { store.clearWatchHistory() }
+            Button("Clear Alerts", role: .destructive) {
+                selectedAlertID = nil
+                store.clearWatchHistory()
+            }
         }
     }
 
@@ -45,7 +49,7 @@ struct WatchHistoryView: View {
                 Text("Recent Alerts")
                     .font(TBTypography.windowTitle)
                     .foregroundStyle(TBColors.textPrimary)
-                Text("The last \(GPUStore.maxWatchHistoryCount) GPU Watch alerts. Click one to jump to its host and GPU.")
+                Text("The last \(GPUStore.maxWatchHistoryCount) GPU Watch alerts. Click to inspect, double-click to jump to its host and GPU.")
                     .font(TBTypography.caption)
                     .foregroundStyle(TBColors.textSecondary)
             }
@@ -105,63 +109,67 @@ struct WatchHistoryView: View {
 
     private func row(_ record: GPUWatchRecord) -> some View {
         let hostExists = store.servers.contains { $0.id == record.serverID }
-        return Button {
-            onOpen(record)
-        } label: {
-            HStack(alignment: .top, spacing: TBSpacing.md) {
-                Image(systemName: record.kind.iconName)
-                    .font(.system(size: 14, weight: .medium))
-                    .foregroundStyle(record.kind.tint)
-                    .frame(width: 22, height: 22)
-                    .background(record.kind.tint.opacity(0.14), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+        let isSelected = selectedAlertID == record.id
+        return HStack(alignment: .top, spacing: TBSpacing.md) {
+            Image(systemName: record.kind.iconName)
+                .font(.system(size: 14, weight: .medium))
+                .foregroundStyle(record.kind.tint)
+                .frame(width: 22, height: 22)
+                .background(record.kind.tint.opacity(0.14), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
 
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(spacing: 6) {
-                        Text(record.title)
-                            .font(TBTypography.cardTitle)
-                            .foregroundStyle(TBColors.textPrimary)
-                            .lineLimit(1)
-                        if record.wasSilenced {
-                            Label("Quiet hours", systemImage: "moon.fill")
-                                .font(TBTypography.micro)
-                                .foregroundStyle(TBColors.vram)
-                                .help("Recorded during quiet hours; no banner was shown")
-                        }
-                    }
-                    Text(record.body)
-                        .font(TBTypography.caption)
-                        .foregroundStyle(TBColors.textSecondary)
-                        .lineLimit(2)
-                    if !hostExists {
-                        Text("Host removed")
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text(record.title)
+                        .font(TBTypography.cardTitle)
+                        .foregroundStyle(TBColors.textPrimary)
+                        .lineLimit(1)
+                    if record.wasSilenced {
+                        Label("Quiet hours", systemImage: "moon.fill")
                             .font(TBTypography.micro)
-                            .foregroundStyle(TBColors.textTertiary)
+                            .foregroundStyle(TBColors.vram)
+                            .help("Recorded during quiet hours; no banner was shown")
                     }
                 }
-
-                Spacer(minLength: TBSpacing.sm)
-
-                VStack(alignment: .trailing, spacing: 2) {
-                    Text(
-                        record.date,
-                        format: Calendar.current.isDateInToday(record.date)
-                            ? .dateTime.hour().minute()
-                            : .dateTime.month(.abbreviated).day().hour().minute()
-                    )
-                        .font(TBTypography.metricSmall)
-                        .foregroundStyle(TBColors.textSecondary)
-                    TimelineView(.periodic(from: .now, by: 30)) { context in
-                        Text(QuickSSHLauncher.relativeTimeString(from: record.date, now: context.date))
-                            .font(TBTypography.micro)
-                            .foregroundStyle(TBColors.textTertiary)
-                    }
+                Text(record.body)
+                    .font(TBTypography.caption)
+                    .foregroundStyle(TBColors.textSecondary)
+                    .lineLimit(2)
+                if !hostExists {
+                    Text("Host removed")
+                        .font(TBTypography.micro)
+                        .foregroundStyle(TBColors.textTertiary)
                 }
             }
-            .padding(.horizontal, TBSpacing.md)
-            .padding(.vertical, TBSpacing.sm + 2)
-            .contentShape(Rectangle())
+
+            Spacer(minLength: TBSpacing.sm)
+
+            VStack(alignment: .trailing, spacing: 2) {
+                Text(
+                    record.date,
+                    format: Calendar.current.isDateInToday(record.date)
+                        ? .dateTime.hour().minute()
+                        : .dateTime.month(.abbreviated).day().hour().minute()
+                )
+                    .font(TBTypography.metricSmall)
+                    .foregroundStyle(TBColors.textSecondary)
+                TimelineView(.periodic(from: .now, by: 30)) { context in
+                    Text(QuickSSHLauncher.relativeTimeString(from: record.date, now: context.date))
+                        .font(TBTypography.micro)
+                        .foregroundStyle(TBColors.textTertiary)
+                }
+            }
         }
-        .buttonStyle(.plain)
-        .disabled(!hostExists)
+        .padding(.horizontal, TBSpacing.md)
+        .padding(.vertical, TBSpacing.sm + 2)
+        .background(isSelected ? TBColors.surfaceSelected : Color.clear)
+        .contentShape(Rectangle())
+        .onTapGesture(count: 2) {
+            if hostExists { onOpen(record) }
+        }
+        .simultaneousGesture(
+            TapGesture(count: 1).onEnded {
+                selectedAlertID = (selectedAlertID == record.id) ? nil : record.id
+            }
+        )
     }
 }

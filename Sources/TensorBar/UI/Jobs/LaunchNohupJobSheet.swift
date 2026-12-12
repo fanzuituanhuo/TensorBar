@@ -6,6 +6,8 @@ struct LaunchNohupJobSheet: View {
     let snapshot: ServerSnapshot
     let initialGPUIndexes: Set<Int>?
     let templateJob: RemoteJobRecord?
+    /// Prefills a run from Projects. Host-level defaults are skipped so one project's setup never leaks into another.
+    var projectDraft: ProjectRunDraft? = nil
     let onLaunched: (RemoteJobRecord) -> Void
 
     @Environment(\.dismiss) private var dismiss
@@ -43,7 +45,7 @@ struct LaunchNohupJobSheet: View {
             // Header
             HStack(alignment: .top) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Run Background Job (nohup)")
+                    Text(projectDraft == nil ? "Run Background Job (nohup)" : "New Project Run (nohup)")
                         .font(TBTypography.sectionTitle)
                         .foregroundStyle(TBColors.textPrimary)
                     Text("Launch a detached command on \(snapshot.config.displayName) (\(snapshot.config.sshHost)).")
@@ -55,6 +57,10 @@ struct LaunchNohupJobSheet: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: TBSpacing.md) {
+                    if projectDraft != nil {
+                        projectTargetSummary
+                    }
+
                     // GPU Selection
                     if !snapshot.gpus.isEmpty {
                         VStack(alignment: .leading, spacing: TBSpacing.xs) {
@@ -89,6 +95,14 @@ struct LaunchNohupJobSheet: View {
                                 ForEach(snapshot.gpus) { gpu in
                                     gpuToggleChip(gpu)
                                 }
+                            }
+
+                            if projectDraft != nil {
+                                Text(selectedGPUIndexes.isEmpty
+                                    ? "No GPU selected: the script sees every GPU on the host."
+                                    : "Selected GPUs are exposed through CUDA_VISIBLE_DEVICES. How multiple GPUs are used is up to the training script.")
+                                    .font(TBTypography.micro)
+                                    .foregroundStyle(TBColors.textTertiary)
                             }
                         }
                     }
@@ -291,8 +305,8 @@ struct LaunchNohupJobSheet: View {
 
     private var previewText: String {
         var parts: [String] = []
-        let wd = workingDirectoryInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !wd.isEmpty {
+        let wd = workingDirectoryInput.trimmingCharacters(in: .newlines)
+        if !wd.trimmingCharacters(in: .whitespaces).isEmpty {
             parts.append("cd \(wd)")
         }
         let env = setupCommandInput.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -321,6 +335,14 @@ struct LaunchNohupJobSheet: View {
             return
         }
 
+        if let projectDraft {
+            workingDirectoryInput = projectDraft.workingDirectory
+            commandInput = projectDraft.command
+            setupCommandInput = ""
+            selectedGPUIndexes = initialGPUIndexes ?? []
+            return
+        }
+
         let defaults = store.latestJobDefaults(for: snapshot.id)
         workingDirectoryInput = defaults.workingDirectory
         setupCommandInput = defaults.setupCommand
@@ -335,8 +357,73 @@ struct LaunchNohupJobSheet: View {
         }
     }
 
+    private var projectTargetSummary: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            summaryLine("SSH target", value: snapshot.config.port.map { "\(snapshot.config.sshHost) (port \($0))" } ?? snapshot.config.sshHost)
+            summaryLine("Working directory", value: workingDirectoryInput.isEmpty ? "(home)" : workingDirectoryInput)
+            if workingDirectoryInput.trimmingCharacters(in: .newlines) != projectDraft?.workingDirectory {
+                Text("Edited: the job runs in the directory above and is listed under that folder.")
+                    .font(TBTypography.micro)
+                    .foregroundStyle(TBColors.warning)
+            }
+        }
+        .padding(TBSpacing.sm)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(TBColors.surface, in: RoundedRectangle(cornerRadius: TBSpacing.controlRadius, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: TBSpacing.controlRadius, style: .continuous)
+                .stroke(TBColors.border, lineWidth: 1)
+        )
+    }
+
+    private func summaryLine(_ title: String, value: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: TBSpacing.sm) {
+            Text(title)
+                .font(TBTypography.label)
+                .foregroundStyle(TBColors.textSecondary)
+                .frame(width: 120, alignment: .leading)
+            Text(value)
+                .font(TBTypography.monoCode)
+                .foregroundStyle(TBColors.textPrimary)
+                .textSelection(.enabled)
+                .lineLimit(2)
+                .truncationMode(.middle)
+        }
+    }
+
+    /// Project runs re-check the latest reading of the same host right before submitting:
+    /// the connection target must be unchanged, the data fresh, and every chosen GPU still the same device.
+    private func verifyProjectRunTarget() -> String? {
+        guard projectDraft != nil else { return nil }
+        guard let live = store.snapshots.first(where: { $0.id == snapshot.id }) else {
+            return "This host is no longer configured."
+        }
+        guard live.config.sshHost == snapshot.config.sshHost, live.config.port == snapshot.config.port else {
+            return "The host's SSH target changed. Close this form and start the run again."
+        }
+        guard !live.isStale, live.lastSample != nil else {
+            return "GPU data for this host is outdated. Refresh the host, then try again."
+        }
+        let changed = selectedGPUIndexes.filter { index in
+            let before = snapshot.gpus.first { $0.index == index }
+            let now = live.gpus.first { $0.index == index }
+            guard let before, let now else { return true }
+            return before.cudaDeviceIdentifier != now.cudaDeviceIdentifier
+        }
+        if !changed.isEmpty {
+            selectedGPUIndexes.subtract(changed)
+            let list = changed.sorted().map(String.init).joined(separator: ", ")
+            return "GPU \(list) changed since this form opened. Choose GPUs again."
+        }
+        return nil
+    }
+
     private func launch() {
         guard canLaunch else { return }
+        if pendingJobID == nil, let problem = verifyProjectRunTarget() {
+            errorMessage = problem
+            return
+        }
         errorMessage = nil
         isLaunching = true
 

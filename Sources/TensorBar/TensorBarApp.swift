@@ -29,12 +29,18 @@ struct TensorBarApp: App {
     @Environment(\.openWindow) private var openWindow
     @Environment(\.dismissWindow) private var dismissWindow
     @State private var store: GPUStore
+    @State private var projects: ProjectStore
     @State private var didCheckStartupPresentation = false
 
     init() {
         let isDemo = CommandLine.arguments.contains("--demo")
             || ProcessInfo.processInfo.environment["TENSORBAR_DEMO"] == "1"
         let gpuStore = isDemo ? GPUStore.makeDemo() : GPUStore()
+        let projectStore = isDemo ? ProjectStore.makeDemo() : ProjectStore()
+        // GPUStore already loaded saved hosts. ProjectStore starts empty, and SwiftUI
+        // onChange does not run until the dashboard view exists.
+        projectStore.reconcile(servers: gpuStore.servers)
+        _projects = State(initialValue: projectStore)
         if !isDemo {
             // Created eagerly so a click on a notification that launched the app is not missed.
             let notifier = WatchNotifier.shared
@@ -59,7 +65,7 @@ struct TensorBarApp: App {
 
         // Primary AI Computing Workspace Window
         Window("TensorBar", id: Self.dashboardWindowID) {
-            WorkspaceView(store: store)
+            WorkspaceView(store: store, projects: projects)
                 .frame(minWidth: 920, minHeight: 600)
                 .windowFullScreenBehavior(.enabled)
         }
