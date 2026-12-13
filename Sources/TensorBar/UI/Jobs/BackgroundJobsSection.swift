@@ -4,10 +4,8 @@ import TensorBarCore
 struct BackgroundJobsSection: View {
     let jobs: [RemoteJobRecord]
     let snapshot: ServerSnapshot
-    let onLaunchNew: () -> Void
     let onViewLog: (RemoteJobRecord) -> Void
-    let onRerun: (RemoteJobRecord) -> Void
-    let onRetryUnconfirmed: (RemoteJobRecord) -> Void
+    let onSync: (RemoteJobRecord) -> Void
     let onStop: (RemoteJobRecord) -> Void
     let onRemove: (RemoteJobRecord) -> Void
     let onClearFinished: () -> Void
@@ -37,15 +35,6 @@ struct BackgroundJobsSection: View {
                     .font(TBTypography.caption)
                     .foregroundStyle(TBColors.textSecondary)
                 }
-
-                Button {
-                    onLaunchNew()
-                } label: {
-                    Label("Run Job", systemImage: "play.fill")
-                        .font(TBTypography.caption)
-                        .foregroundStyle(TBColors.accent)
-                }
-                .buttonStyle(.plain)
             }
             .padding(.horizontal, TBSpacing.lg)
             .padding(.top, TBSpacing.lg)
@@ -128,14 +117,14 @@ struct BackgroundJobsSection: View {
             HStack(spacing: TBSpacing.xs) {
                 if status == .unconfirmed {
                     Button {
-                        onRetryUnconfirmed(job)
+                        onSync(job)
                     } label: {
-                        Label("Retry / Sync", systemImage: "arrow.clockwise")
+                        Label("Sync", systemImage: "arrow.clockwise")
                             .font(TBTypography.caption)
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
-                    .help("Reuse the same Job ID to recover an already-started process or launch if not started")
+                    .help("Check the remote job record")
                 }
 
                 Button {
@@ -146,18 +135,6 @@ struct BackgroundJobsSection: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
-
-                if job.launchState == .confirmed {
-                    Button {
-                        onRerun(job)
-                    } label: {
-                        Image(systemName: "arrow.triangle.2.circlepath")
-                            .font(.system(size: 11))
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .help("Re-run as a new job with same settings")
-                }
 
                 if job.hasVerifiableIdentity && (status == .running || (status == .unknown && job.groupToken != nil)) {
                     Button(role: .destructive) {

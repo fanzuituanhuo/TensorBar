@@ -143,17 +143,6 @@ public struct DemoWorkspaceReader: RemoteWorkspaceReader {
 public struct DemoRemoteExecutor: RemoteCommandExecutor {
     public init() {}
 
-    public func launchNohupJob(_ request: RemoteJobRequest, on server: ServerConfig) async throws -> RemoteJobLaunchResult {
-        try await Task.sleep(for: .milliseconds(400))
-        return RemoteJobLaunchResult(
-            pid: Int.random(in: 3_200_000...3_400_000),
-            logPath: request.logPath,
-            exitCode: 0,
-            failureStage: "command",
-            finishedAt: Date()
-        )
-    }
-
     public func queryJobRecord(jobID: UUID, on server: ServerConfig) async throws -> RemoteJobLaunchResult? {
         nil
     }

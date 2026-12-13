@@ -13,7 +13,7 @@ TensorBar 正在从单纯的「GPU 状态监控器」演进为覆盖 **Observe �
 
 1. **Observe（观测）**：随时知道每台服务器、每张卡和每个训练进程正在发生什么。
 2. **Operate（操作）**：不必切去打开十几个终端，就能完成文件传输、端口转发、Tmux 与环境管理等高频操作。
-3. **Experiment（实验）**：围绕深度学习训练任务本身，管理启动、指定 GPU、实时日志、指标与 Checkpoint。
+3. **Experiment（实验）**：围绕深度学习训练任务本身，跟踪 GPU 占用、实时日志、指标与 Checkpoint。
 
 ---
 
@@ -53,7 +53,7 @@ TensorBar 正在从单纯的「GPU 状态监控器」演进为覆盖 **Observe �
 ### 3. Experiment · 深度学习实验管理
 
 - **Experiment Manager（实验管理器）**
-  - 一键启动训练并自动绑定选中的 `CUDA_VISIBLE_DEVICES`
+  - 由 Agent 或终端启动训练，TensorBar 提供 GPU 状态和可复制的 `CUDA_VISIBLE_DEVICES`
   - 实时查看远端训练日志、训练进度、Loss 曲线与 Checkpoint 产出
   - 个人实验运行流水账（记录历史命令、主机、卡号、时长与峰值显存）
 

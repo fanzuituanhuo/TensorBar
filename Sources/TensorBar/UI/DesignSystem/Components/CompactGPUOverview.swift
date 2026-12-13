@@ -204,7 +204,7 @@ struct CompactGPUOverview: View {
                     .stroke(TBColors.accent.opacity(0.35), lineWidth: 1)
             )
         } else {
-            Text("Click a GPU to select for New Run · ⌘-click for multi-select · Double-click for details.")
+            Text("Click a GPU to select · ⌘-click for multi-select · Double-click for details.")
                 .font(TBTypography.micro)
                 .foregroundStyle(TBColors.textTertiary)
                 .fixedSize(horizontal: false, vertical: true)

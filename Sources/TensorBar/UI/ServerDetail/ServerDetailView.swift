@@ -11,7 +11,6 @@ struct ServerDetailView: View {
     var highlightedGPUIndexes: Set<Int> = []
     let onCopy: (String) -> Void
     let onMessage: (String) -> Void
-    let onLaunchJob: (Set<Int>?, RemoteJobRecord?) -> Void
     let onViewJobLog: (RemoteJobRecord) -> Void
     let onBrowseProjects: () -> Void
 
@@ -116,19 +115,6 @@ struct ServerDetailView: View {
                             .buttonStyle(.plain)
                             .help(cmd)
                         }
-
-                        Button {
-                            let preselect: Set<Int>? = activeGPU.map { [$0.index] }
-                            onLaunchJob(preselect, nil)
-                        } label: {
-                            Label("Run Job", systemImage: "play.fill")
-                                .font(TBTypography.caption)
-                                .foregroundStyle(TBColors.accent)
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .disabled(snapshot.isStale)
-                        .help("Run a background nohup job on this host")
                     }
 
                     if displayedGPUs.isEmpty {
@@ -181,13 +167,14 @@ struct ServerDetailView: View {
                     BackgroundJobsSection(
                         jobs: serverJobs,
                         snapshot: snapshot,
-                        onLaunchNew: { onLaunchJob(activeGPU.map { [$0.index] }, nil) },
                         onViewLog: onViewJobLog,
-                        onRerun: { job in onLaunchJob(nil, job) },
-                        onRetryUnconfirmed: { job in
+                        onSync: { job in
                             Task {
                                 do {
-                                    let confirmed = try await store.retryLaunchJob(id: job.id)
+                                    guard let confirmed = try await store.reconcileJob(id: job.id) else {
+                                        onMessage("Could not confirm this job on the host")
+                                        return
+                                    }
                                     let pidText = confirmed.pid.map { "PID \($0)" } ?? ""
                                     onMessage("Synced \(confirmed.name) \(pidText)".trimmingCharacters(in: .whitespaces))
                                 } catch {
@@ -296,7 +283,7 @@ struct ServerDetailView: View {
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
-            .help("Browse folders on \(snapshot.config.displayName) and start runs from a project")
+            .help("Browse folders on \(snapshot.config.displayName)")
 
             StatusIndicator(
                 tone: snapshot.isStale ? .offline : (snapshot.state.isConnected ? .online : .loading),

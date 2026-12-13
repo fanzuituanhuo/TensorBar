@@ -50,19 +50,6 @@ public struct ProjectSelection: Sendable, Equatable {
     }
 }
 
-/// Values used once to prefill a new launch form. Never persisted.
-public struct ProjectRunDraft: Sendable, Equatable {
-    public let serverID: UUID
-    public let workingDirectory: String
-    public let command: String
-
-    public init(serverID: UUID, workingDirectory: String, command: String) {
-        self.serverID = serverID
-        self.workingDirectory = workingDirectory
-        self.command = command
-    }
-}
-
 public struct DirectoryNode: Sendable, Equatable {
     public let path: String
     public var entries: [DirectoryEntry]
@@ -264,12 +251,6 @@ public final class ProjectStore {
         guard let node = nodes[root], node.hasLoaded else { return false }
         if let error = node.error, error.isPathError { return false }
         return true
-    }
-
-    public func makeRunDraft() -> ProjectRunDraft? {
-        guard isProjectDirectoryReadable, let selection, let root = selection.projectRoot else { return nil }
-        let command = selectedScriptPath.flatMap { ProjectCommandBuilder.pythonCommand(scriptPath: $0, projectRoot: root) } ?? ""
-        return ProjectRunDraft(serverID: selection.serverID, workingDirectory: root, command: command)
     }
 
     // MARK: - Host lifecycle
@@ -729,7 +710,7 @@ public final class ProjectStore {
         selection?.selectedKind = nil
     }
 
-    /// Sets the run directory. Expanding subfolders afterwards never changes it.
+    /// Sets the project root. Expanding subfolders afterwards never changes it.
     public func openProject(_ path: String) {
         openProject(path, loadIfNeeded: true)
     }

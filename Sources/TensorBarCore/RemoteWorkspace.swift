@@ -299,15 +299,3 @@ public enum RemotePath {
         return rest.isEmpty ? "~" : "~/" + rest
     }
 }
-
-/// Builds the command used to run a Python file from a project root.
-public enum ProjectCommandBuilder {
-    /// `python -u './scripts/train.py'`. The script path is relative to the project root and POSIX-quoted,
-    /// so file names are never interpreted as shell syntax. Returns `nil` when the file is outside the project.
-    public static func pythonCommand(scriptPath: String, projectRoot: String) -> String? {
-        guard let relative = RemotePath.relative(scriptPath, to: projectRoot), !relative.isEmpty else {
-            return nil
-        }
-        return "python -u " + SSHDestination.posixSingleQuoted("./" + relative)
-    }
-}

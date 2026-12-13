@@ -17,7 +17,6 @@ struct ServerInspectorView: View {
     let onCopy: (String) -> Void
     let onMessage: (String) -> Void
     let onRefresh: () -> Void
-    let onLaunchJob: (Set<Int>?) -> Void
     let onViewJobLog: (RemoteJobRecord) -> Void
     let onKillProcess: (RemoteProcessIdentity, RemoteProcessSignal) async throws -> Void
 
@@ -357,14 +356,6 @@ struct ServerInspectorView: View {
         VStack(alignment: .leading, spacing: TBSpacing.sm) {
             sectionTitle("QUICK ACTIONS")
             VStack(spacing: TBSpacing.xs) {
-                actionButton(
-                    title: "Run Background Job (nohup)",
-                    subtitle: snapshot.isStale ? "Disabled while host is offline" : "Launch detached command with log capture",
-                    icon: "play.fill",
-                    isDisabled: snapshot.isStale
-                ) {
-                    onLaunchJob(nil)
-                }
                 if let freeCmd = snapshot.cudaVisibleDevicesCommand {
                     actionButton(title: "Copy All Available GPUs", subtitle: freeCmd, icon: "sparkles") {
                         onCopy(freeCmd)
@@ -531,15 +522,6 @@ struct ServerInspectorView: View {
             sectionTitle("QUICK ACTIONS")
 
             VStack(spacing: TBSpacing.xs) {
-                actionButton(
-                    title: "Run Job on GPU \(gpu.index)",
-                    subtitle: snapshot.isStale ? "Disabled while host is offline" : "nohup with CUDA_VISIBLE_DEVICES=\(gpu.index)",
-                    icon: "play.fill",
-                    isDisabled: snapshot.isStale
-                ) {
-                    onLaunchJob([gpu.index])
-                }
-
                 actionButton(
                     title: "Copy GPU \(gpu.index) Env",
                     subtitle: snapshot.isStale ? "Disabled while host is offline" : gpu.cudaVisibleDevicesCommand,

@@ -6,8 +6,6 @@ struct ProjectsView: View {
     let store: GPUStore
     let projects: ProjectStore
     let searchText: String
-    let selectedGPUIDs: Set<String>
-    let onNewRun: (ProjectRunDraft) -> Void
     let onViewJobLog: (ServerSnapshot, RemoteJobRecord) -> Void
     let onCopy: (String) -> Void
     let onAddHost: () -> Void
@@ -26,29 +24,6 @@ struct ProjectsView: View {
     private var activeSnapshot: ServerSnapshot? {
         guard let id = projects.activeServerID else { return nil }
         return store.snapshots.first { $0.id == id }
-    }
-
-    private var runBlockedReason: String? {
-        guard let root = projects.projectRoot else { return "Open a project first" }
-        if !projects.isProjectDirectoryReadable {
-            if projects.node(for: root)?.isLoading == true || projects.isLoadingRoot {
-                return "Loading project directory…"
-            }
-            return "Project directory could not be loaded"
-        }
-        guard let snapshot = activeSnapshot else { return "Host is not configured" }
-        if !snapshot.config.isEnabled { return "Host is disabled" }
-        if snapshot.isStale { return "GPU data is outdated; refresh the host before starting a run" }
-        if snapshot.lastSample == nil { return "Waiting for the first GPU reading" }
-        return nil
-    }
-
-    private var validSelectedGPUIndexes: [Int] {
-        guard let snapshot = activeSnapshot, !selectedGPUIDs.isEmpty else { return [] }
-        return snapshot.gpus
-            .filter { selectedGPUIDs.contains($0.cudaDeviceIdentifier) }
-            .map(\.index)
-            .sorted()
     }
 
     var body: some View {
@@ -250,7 +225,7 @@ struct ProjectsView: View {
                         .foregroundStyle(TBColors.textTertiary)
                 }
                 .buttonStyle(.plain)
-                .help("Close project (stop using this folder as the run directory)")
+                .help("Close project")
             }
 
             HStack(spacing: TBSpacing.sm) {
@@ -334,7 +309,7 @@ struct ProjectsView: View {
             Text("No SSH hosts yet")
                 .font(TBTypography.cardTitle)
                 .foregroundStyle(TBColors.textPrimary)
-            Text("Add a host to browse its projects and start runs.")
+            Text("Add a host to browse its projects.")
                 .font(TBTypography.caption)
                 .foregroundStyle(TBColors.textSecondary)
             Button("Add Host", action: onAddHost)
@@ -833,7 +808,7 @@ struct ProjectsView: View {
         return DisclosureGroup(isExpanded: $isRecentJobsExpanded) {
             VStack(spacing: 0) {
                 if jobs.isEmpty {
-                    Text("No runs from this folder yet.")
+                    Text("No saved jobs for this folder.")
                         .font(TBTypography.caption)
                         .foregroundStyle(TBColors.textTertiary)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -849,7 +824,7 @@ struct ProjectsView: View {
             .padding(.top, TBSpacing.xs)
         } label: {
             HStack(spacing: TBSpacing.xs) {
-                sectionTitle("RECENT JOBS")
+                sectionTitle("JOB HISTORY")
                 if !jobs.isEmpty {
                     Text("\(jobs.count)")
                         .font(TBTypography.micro.monospacedDigit())
@@ -938,33 +913,11 @@ struct ProjectsView: View {
                     .buttonStyle(.bordered)
                     .controlSize(.small)
                 }
-
-                Button {
-                    if let draft = projects.makeRunDraft() {
-                        onNewRun(draft)
-                    }
-                } label: {
-                    Label(newRunButtonTitle, systemImage: "play.fill")
-                        .font(TBTypography.caption)
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-                .disabled(runBlockedReason != nil)
-                .help(runBlockedReason ?? "Start a background run from \(projects.projectRoot ?? "")")
             }
         }
         .padding(.horizontal, TBSpacing.lg)
         .padding(.vertical, TBSpacing.sm + 2)
         .background(TBColors.surface.opacity(0.6))
-    }
-
-    private var newRunButtonTitle: String {
-        let gpus = validSelectedGPUIndexes
-        if gpus.isEmpty {
-            return "New Run"
-        }
-        let ids = gpus.map(String.init).joined(separator: ",")
-        return "New Run (GPU \(ids))"
     }
 
     private func selectedFileStrip(path: String) -> some View {
@@ -981,7 +934,7 @@ struct ProjectsView: View {
 
             if projects.selectionIsOutsideProject {
                 Label(
-                    projects.projectRoot == nil ? "Open a project to run" : "Outside open project",
+                    projects.projectRoot == nil ? "No open project" : "Outside open project",
                     systemImage: "info.circle"
                 )
                 .font(TBTypography.micro)

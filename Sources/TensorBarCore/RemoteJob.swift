@@ -109,77 +109,6 @@ public enum RemoteJobStatus: Equatable, Sendable {
     }
 }
 
-public struct RemoteJobRequest: Sendable, Equatable {
-    public var jobID: UUID
-    public var name: String
-    public var gpuIdentifiers: [String]
-    public var gpuIndexes: [Int]
-    public var workingDirectory: String
-    public var setupCommand: String
-    public var command: String
-    public var logPath: String
-
-    public init(
-        jobID: UUID = UUID(),
-        name: String = "",
-        gpuIdentifiers: [String] = [],
-        gpuIndexes: [Int] = [],
-        workingDirectory: String = "",
-        setupCommand: String = "",
-        command: String,
-        logPath: String = ""
-    ) {
-        self.jobID = jobID
-        self.name = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        self.gpuIdentifiers = gpuIdentifiers
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-        self.gpuIndexes = gpuIndexes
-        let cleanedWorkingDir = workingDirectory.trimmingCharacters(in: .newlines)
-        self.workingDirectory = cleanedWorkingDir.trimmingCharacters(in: .whitespaces).isEmpty ? "" : cleanedWorkingDir
-        self.setupCommand = setupCommand.trimmingCharacters(in: .whitespacesAndNewlines)
-        self.command = command.trimmingCharacters(in: .whitespacesAndNewlines)
-        self.logPath = logPath.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    public var displayName: String {
-        if !name.isEmpty { return name }
-        let firstLine = command.components(separatedBy: .newlines).first ?? command
-        let trimmed = firstLine.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.count <= 48 { return trimmed }
-        return String(trimmed.prefix(45)) + "…"
-    }
-
-    public static func defaultLogPath(name: String, command: String, now: Date = Date()) -> String {
-        let rawBase = name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? command : name
-        let slug = sanitizeSlug(rawBase)
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = "yyyyMMdd-HHmmss"
-        let stamp = formatter.string(from: now)
-        return "~/tensorbar-logs/\(slug)-\(stamp).log"
-    }
-
-    private static func sanitizeSlug(_ text: String) -> String {
-        let lower = text.lowercased()
-        var result = ""
-        var lastWasDash = false
-        for scalar in lower.unicodeScalars {
-            let isAlnum = (48...57).contains(scalar.value) || (97...122).contains(scalar.value)
-            if isAlnum {
-                result.append(Character(scalar))
-                lastWasDash = false
-            } else if !lastWasDash && !result.isEmpty {
-                result.append("-")
-                lastWasDash = true
-            }
-            if result.count >= 24 { break }
-        }
-        let trimmed = result.trimmingCharacters(in: CharacterSet(charactersIn: "-"))
-        return trimmed.isEmpty ? "job" : trimmed
-    }
-}
-
 public struct RemoteJobLaunchResult: Sendable, Equatable {
     public let pid: Int
     public let processGroupID: Int?
@@ -364,19 +293,6 @@ public struct RemoteJobRecord: Identifiable, Sendable, Equatable, Codable {
         processIdentity?.canVerifyProcess == true
     }
 
-    public func retryRequest() -> RemoteJobRequest {
-        RemoteJobRequest(
-            jobID: id,
-            name: name,
-            gpuIdentifiers: gpuIdentifiers,
-            gpuIndexes: gpuIndexes,
-            workingDirectory: workingDirectory,
-            setupCommand: setupCommand,
-            command: command,
-            logPath: logPath
-        )
-    }
-
     public func isRunning(in snapshot: ServerSnapshot) -> Bool? {
         guard launchState == .confirmed, let sample = snapshot.lastSample, !snapshot.isStale else { return nil }
         if let expectedBoot = bootID, let currentBoot = sample.hostBootID, expectedBoot != currentBoot {
@@ -458,29 +374,10 @@ public enum RemoteActionError: Error, LocalizedError, Sendable, Equatable {
     case unverifiableProcessIdentity
     case processIdentityMismatch
     case processNotFound
-    case jobLaunchInProgress
-    case logFileUnavailable(reason: String)
-    case workingDirectoryUnavailable(path: String)
-    case emptyCommand
     case emptyLogPath
     case timedOut(seconds: Int)
     case processLaunchFailed(String)
     case sshFailed(exitCode: Int32, stderr: String)
-    case missingPID(output: String)
-
-    /// True when the error proves the remote host definitely did NOT start the background job.
-    public var isDefinitePreLaunchFailure: Bool {
-        switch self {
-        case .invalidHost, .invalidPort, .emptyCommand, .emptyLogPath,
-             .logFileUnavailable, .workingDirectoryUnavailable:
-            return true
-        case .invalidPID, .unverifiableProcessIdentity, .processIdentityMismatch,
-             .processNotFound, .jobLaunchInProgress, .timedOut,
-             .processLaunchFailed, .sshFailed, .missingPID:
-            return false
-        }
-    }
-
     public var errorDescription: String? {
         switch self {
         case .invalidHost:
@@ -495,17 +392,6 @@ public enum RemoteActionError: Error, LocalizedError, Sendable, Equatable {
             return "进程身份校验失败（原进程已退出或主机已重启，PID 可能已被复用），已取消发送信号"
         case .processNotFound:
             return "进程已不存在（可能已结束）"
-        case .jobLaunchInProgress:
-            return "远端正在启动同一任务，请稍后重试同步状态"
-        case .logFileUnavailable(let reason):
-            if reason == "directory" {
-                return "日志路径指向一个目录，无法写入，任务未启动"
-            }
-            return "日志文件无法打开或没有写入权限，任务未启动"
-        case .workingDirectoryUnavailable(let path):
-            return "工作目录不存在或无法进入（\(path)），任务未启动"
-        case .emptyCommand:
-            return "请输入要执行的命令"
         case .emptyLogPath:
             return "日志文件路径不能为空"
         case .timedOut(let seconds):
@@ -531,14 +417,11 @@ public enum RemoteActionError: Error, LocalizedError, Sendable, Equatable {
                 return cleaned.components(separatedBy: .newlines).first ?? cleaned
             }
             return "远程命令执行失败（退出码 \(exitCode)）"
-        case .missingPID:
-            return "命令已下发，但未能获取后台进程 PID"
         }
     }
 }
 
 public protocol RemoteCommandExecutor: Sendable {
-    func launchNohupJob(_ request: RemoteJobRequest, on server: ServerConfig) async throws -> RemoteJobLaunchResult
     func queryJobRecord(jobID: UUID, on server: ServerConfig) async throws -> RemoteJobLaunchResult?
     func killProcess(identity: RemoteProcessIdentity, signal: RemoteProcessSignal, on server: ServerConfig) async throws
     func fetchLogTail(path: String, lines: Int, on server: ServerConfig) async throws -> String
@@ -559,16 +442,10 @@ public struct SSHRemoteExecutor: RemoteCommandExecutor {
 
     static let identityMismatchMarker = "__TENSORBAR_IDENTITY_MISMATCH__"
     static let noSuchProcessMarker = "__TENSORBAR_NO_SUCH_PROCESS__"
-    static let jobLockedMarker = "__TENSORBAR_JOB_LOCKED__"
     static let jobNotFoundMarker = "__TENSORBAR_JOB_NOT_FOUND__"
-    static let logOpenFailedMarker = "__TENSORBAR_LOG_OPEN_FAILED__"
-    static let workdirFailedMarker = "__TENSORBAR_WORKDIR_FAILED__"
 
     static let identityMismatchExitCode: Int32 = 66
     static let noSuchProcessExitCode: Int32 = 67
-    static let jobLockedExitCode: Int32 = 68
-    static let logOpenFailedExitCode: Int32 = 69
-    static let workdirFailedExitCode: Int32 = 70
 
     public let sshExecutablePath: String
     public let connectTimeoutSeconds: Int
@@ -582,48 +459,6 @@ public struct SSHRemoteExecutor: RemoteCommandExecutor {
         self.sshExecutablePath = sshExecutablePath
         self.connectTimeoutSeconds = connectTimeoutSeconds
         self.commandTimeoutSeconds = commandTimeoutSeconds
-    }
-
-    public func launchNohupJob(_ request: RemoteJobRequest, on server: ServerConfig) async throws -> RemoteJobLaunchResult {
-        guard !request.command.isEmpty else {
-            throw RemoteActionError.emptyCommand
-        }
-        let resolvedLogPath = request.logPath.isEmpty
-            ? RemoteJobRequest.defaultLogPath(name: request.name, command: request.command)
-            : request.logPath
-        let remoteCommand = Self.buildLaunchCommand(request: request, logPath: resolvedLogPath)
-        let output: String
-        do {
-            output = try await runSSH(remoteCommand: remoteCommand, on: server)
-        } catch RemoteActionError.sshFailed(let exitCode, let stderr) {
-            if exitCode == Self.jobLockedExitCode || stderr.contains(Self.jobLockedMarker) {
-                throw RemoteActionError.jobLaunchInProgress
-            }
-            if exitCode == Self.logOpenFailedExitCode || stderr.contains(Self.logOpenFailedMarker) {
-                let reason = stderr.contains("\(Self.logOpenFailedMarker):directory") ? "directory" : "unwritable"
-                throw RemoteActionError.logFileUnavailable(reason: reason)
-            }
-            if exitCode == Self.workdirFailedExitCode || stderr.contains(Self.workdirFailedMarker) {
-                throw RemoteActionError.workingDirectoryUnavailable(path: request.workingDirectory)
-            }
-            throw RemoteActionError.sshFailed(exitCode: exitCode, stderr: stderr)
-        }
-        guard let parsed = Self.parseLaunchMetadata(from: output) else {
-            throw RemoteActionError.missingPID(output: output)
-        }
-        return RemoteJobLaunchResult(
-            pid: parsed.pid,
-            processGroupID: parsed.processGroupID,
-            logPath: parsed.logPath ?? resolvedLogPath,
-            bootID: parsed.bootID,
-            procStartTicks: parsed.procStartTicks,
-            startTimeToken: parsed.startTimeToken,
-            exitCode: parsed.exitCode,
-            failureStage: parsed.failureStage,
-            groupToken: parsed.groupToken,
-            groupIsRunning: parsed.groupIsRunning,
-            finishedAt: parsed.finishedAt
-        )
     }
 
     public func queryJobRecord(jobID: UUID, on server: ServerConfig) async throws -> RemoteJobLaunchResult? {
@@ -701,114 +536,6 @@ public struct SSHRemoteExecutor: RemoteCommandExecutor {
 
     private static let readBootIDSnippet =
         "_tb_boot=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null | tr -d ' \\t\\r\\n'); [ -z \"$_tb_boot\" ] && _tb_boot=$(awk '/^btime /{print \"btime:\"$2; exit}' /proc/stat 2>/dev/null || true)"
-
-    /// Only the detached wrapper that publishes the launch record can run training.
-    static func buildLaunchCommand(request: RemoteJobRequest, logPath: String) -> String {
-        let jobKey = request.jobID.uuidString.lowercased()
-        let quotedJobKey = SSHDestination.posixSingleQuoted(jobKey)
-
-        // Build inner wrapper script that runs inside the isolated process group.
-        var innerLines: [String] = [
-            "_tb_exit_file=\"$HOME/.tensorbar/jobs/\"\(quotedJobKey)\".exit\"",
-            "_tb_stage=\(request.setupCommand.isEmpty ? "command" : "setup")",
-            "_tb_wrote_exit=0",
-            "_tb_record_exit() { _tb_rc=$?; [ \"$_tb_wrote_exit\" -eq 1 ] && return; _tb_wrote_exit=1; _tb_tmp=\"${_tb_exit_file}.tmp.$$\"; printf '\(exitCodeMarker)%s\\n\(finishedAtMarker)%s\\n\(stageMarker)%s\\n' \"$_tb_rc\" \"$(date +%s 2>/dev/null || echo 0)\" \"$_tb_stage\" > \"$_tb_tmp\" && mv -f \"$_tb_tmp\" \"$_tb_exit_file\"; }",
-            "trap '_tb_record_exit' EXIT",
-            // Bash can run EXIT with status zero when TERM interrupts a foreground command.
-            "trap '_tb_stage=signal; exit 143' TERM"
-        ]
-        if !request.gpuIdentifiers.isEmpty {
-            let value = request.gpuIdentifiers.joined(separator: ",")
-            innerLines.append("export CUDA_VISIBLE_DEVICES=\(SSHDestination.posixSingleQuoted(value))")
-        }
-        if !request.setupCommand.isEmpty {
-            innerLines.append("eval \(SSHDestination.posixSingleQuoted(request.setupCommand))")
-            innerLines.append("_tb_setup_rc=$?")
-            innerLines.append("if [ \"$_tb_setup_rc\" -ne 0 ]; then printf '[TensorBar] Environment setup failed (exit %s); skipping command.\\n' \"$_tb_setup_rc\" >&2; exit \"$_tb_setup_rc\"; fi")
-        }
-        innerLines.append("_tb_stage=command")
-        innerLines.append("( trap - EXIT; eval \(SSHDestination.posixSingleQuoted(request.command)) )")
-        innerLines.append("_tb_cmd_rc=$?")
-        innerLines.append("exit \"$_tb_cmd_rc\"")
-        let innerScript = innerLines.joined(separator: "\n")
-
-        let startupScript = """
-            META_FILE=$1
-            LOG_FILE=$2
-            RUNNER=$3
-            \(readBootIDSnippet)
-            _tb_pgid=
-            _tb_ticks=
-            _tb_stat=$(cat "/proc/$$/stat" 2>/dev/null)
-            if [ -n "$_tb_stat" ]; then
-                _tb_rest=${_tb_stat##*) }
-                _tb_pgid=$(printf '%s\\n' "$_tb_rest" | awk '{print $3}')
-                _tb_ticks=$(printf '%s\\n' "$_tb_rest" | awk '{print $20}')
-            elif [ "$4" = isolated ]; then
-                _tb_pgid=$$
-            fi
-            _tb_lstart=$(LC_ALL=C ps -o lstart= -p "$$" 2>/dev/null | awk '{$1=$1; print}')
-            _tb_candidate=$(mktemp "$META_FILE.XXXXXXXX") || exit 1
-            trap 'rm -f -- "$_tb_candidate"' EXIT
-            _tb_token=
-            if [ "$_tb_pgid" = "$$" ]; then
-                _tb_token=${_tb_candidate##*/}
-            else
-                _tb_pgid=
-            fi
-            printf '\(pidMarker)%s\\n\(pgidMarker)%s\\n\(bootMarker)%s\\n\(ticksMarker)%s\\n\(lstartMarker)%s\\n\(groupTokenMarker)%s\\n\(logMarker)%s\\n' "$$" "$_tb_pgid" "$_tb_boot" "$_tb_ticks" "$_tb_lstart" "$_tb_token" "$LOG_FILE" > "$_tb_candidate" || exit 1
-            if [ -d "$META_FILE" ] || ! ln "$_tb_candidate" "$META_FILE" 2>/dev/null; then
-                [ -f "$META_FILE" ] && exit 0
-                printf '[TensorBar] Could not publish the job launch record.\\n' >&2
-                exit 1
-            fi
-            rm -f -- "$_tb_candidate"
-            export TENSORBAR_JOB_TOKEN="$_tb_token"
-            exec "$RUNNER" -c \(SSHDestination.posixSingleQuoted(innerScript))
-            """
-        let quotedStartup = SSHDestination.posixSingleQuoted(startupScript)
-        let logExpr = posixPathExpression(logPath)
-
-        var outerParts: [String] = [
-            "JOB_DIR=\"$HOME/.tensorbar/jobs\"",
-            "META_FILE=\"$JOB_DIR/\"\(quotedJobKey)\".meta\"",
-            "EXIT_FILE=\"$JOB_DIR/\"\(quotedJobKey)\".exit\"",
-            "mkdir -p -- \"$JOB_DIR\" || exit 1",
-            "_tb_reply() { cat \"$META_FILE\" || exit 1; if [ -f \"$EXIT_FILE\" ]; then cat \"$EXIT_FILE\" || exit 1; fi; exit 0; }",
-            "[ -f \"$META_FILE\" ] && _tb_reply"
-        ]
-
-        // Change to working directory before resolving relative log paths.
-        if !request.workingDirectory.isEmpty {
-            outerParts.append("if ! cd -- \(posixPathExpression(request.workingDirectory)) 2>/dev/null; then printf '\(workdirFailedMarker)\\n' >&2; exit \(workdirFailedExitCode); fi")
-        }
-
-        // Resolve log path to an absolute canonical path and synchronously open fd 3 before spawning.
-        outerParts.append("RAW_LOG=\(logExpr)")
-        outerParts.append("case \"$RAW_LOG\" in */) printf '\(logOpenFailedMarker):directory\\n' >&2; exit \(logOpenFailedExitCode) ;; esac")
-        outerParts.append("if [ -d \"$RAW_LOG\" ]; then printf '\(logOpenFailedMarker):directory\\n' >&2; exit \(logOpenFailedExitCode); fi")
-        outerParts.append("LOG_DIR=$(dirname -- \"$RAW_LOG\")")
-        outerParts.append("LOG_BASE=$(basename -- \"$RAW_LOG\")")
-        outerParts.append("if ! mkdir -p -- \"$LOG_DIR\" 2>/dev/null; then printf '\(logOpenFailedMarker):unwritable\\n' >&2; exit \(logOpenFailedExitCode); fi")
-        outerParts.append("ABS_LOG_DIR=$(cd -- \"$LOG_DIR\" 2>/dev/null && pwd -P)")
-        outerParts.append("if [ -z \"$ABS_LOG_DIR\" ]; then printf '\(logOpenFailedMarker):unwritable\\n' >&2; exit \(logOpenFailedExitCode); fi")
-        outerParts.append("if [ \"$ABS_LOG_DIR\" = \"/\" ]; then LOG_FILE=\"/$LOG_BASE\"; else LOG_FILE=\"$ABS_LOG_DIR/$LOG_BASE\"; fi")
-        outerParts.append("if [ -d \"$LOG_FILE\" ]; then printf '\(logOpenFailedMarker):directory\\n' >&2; exit \(logOpenFailedExitCode); fi")
-        outerParts.append("if ! ( : >> \"$LOG_FILE\" ) 2>/dev/null; then printf '\(logOpenFailedMarker):unwritable\\n' >&2; exit \(logOpenFailedExitCode); fi")
-        outerParts.append("exec 3>>\"$LOG_FILE\"")
-
-        // The detached wrapper owns publication even when the SSH shell is interrupted.
-        outerParts.append("RUNNER=/bin/sh; [ -x /bin/bash ] && RUNNER=/bin/bash")
-        let startupArgs = "\"$RUNNER\" -c \(quotedStartup) tensorbar \"$META_FILE\" \"$LOG_FILE\" \"$RUNNER\""
-        outerParts.append("if command -v setsid >/dev/null 2>&1; then nohup setsid \(startupArgs) isolated </dev/null >&3 2>&1 3>&- & elif command -v python3 >/dev/null 2>&1; then nohup python3 -c 'import os,sys; os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])' \(startupArgs) isolated </dev/null >&3 2>&1 3>&- & else nohup \(startupArgs) shared </dev/null >&3 2>&1 3>&- & fi")
-        outerParts.append("_tb_child=$!; exec 3>&-")
-        outerParts.append("_tb_try=0; while [ \"$_tb_try\" -lt 5 ]; do [ -f \"$META_FILE\" ] && _tb_reply; kill -0 \"$_tb_child\" 2>/dev/null || break; sleep 1; _tb_try=$((_tb_try + 1)); done")
-        outerParts.append("[ -f \"$META_FILE\" ] && _tb_reply")
-        outerParts.append("printf '\(jobLockedMarker)\\n' >&2; exit \(jobLockedExitCode)")
-
-        let outerScript = outerParts.joined(separator: "; ")
-        return "/bin/sh -c \(SSHDestination.posixSingleQuoted(outerScript))"
-    }
 
     // Return 0 for a verified member, 1 for an empty group, or 2 if membership cannot be verified.
     private static let groupProbe = """

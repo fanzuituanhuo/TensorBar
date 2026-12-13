@@ -32,18 +32,9 @@ struct WorkspaceView: View {
     @State private var projectSearchText: String = ""
     @State private var toast: ToastMessage?
     @State private var isPresentingAddHost: Bool = false
-    @State private var launchJobContext: LaunchJobContext?
     @State private var logViewerContext: LogViewerContext?
     @State private var hostWindow: NSWindow?
     @State private var isFullScreen: Bool = false
-
-    private struct LaunchJobContext: Identifiable {
-        let id = UUID()
-        let snapshot: ServerSnapshot
-        let initialGPUIndexes: Set<Int>?
-        let templateJob: RemoteJobRecord?
-        var projectDraft: ProjectRunDraft? = nil
-    }
 
     private struct LogViewerContext: Identifiable {
         let id = UUID()
@@ -110,37 +101,7 @@ struct WorkspaceView: View {
                     .disabled(store.isRefreshing || store.enabledSnapshots.isEmpty)
                 }
 
-                if isProjectsPage {
-                    let target = projects.activeServer?.displayName ?? "host"
-                    Button {
-                        openProjectRun()
-                    } label: {
-                        Label("New Run on \(target)", systemImage: "play.circle")
-                    }
-                    .help(projects.projectRoot == nil
-                        ? "Open a project first"
-                        : "Start a background run from \(projects.projectRoot ?? "") on \(target)")
-                    .disabled(projectRunSnapshot == nil)
-                }
-
                 if let activeServer = activeServerSnapshot {
-                    if !isProjectsPage {
-                        Button {
-                            let preselect: Set<Int>? = (selection == .server(activeServer.id))
-                                ? selectedGPUIndex.map { [$0] }
-                                : nil
-                            launchJobContext = LaunchJobContext(
-                                snapshot: activeServer,
-                                initialGPUIndexes: preselect,
-                                templateJob: nil
-                            )
-                        } label: {
-                            Label("Run Job", systemImage: "play.circle")
-                        }
-                        .help("Run a background nohup job on \(activeServer.config.displayName)")
-                        .disabled(activeServer.isStale)
-                    }
-
                     Button {
                         QuickSSHLauncher.openTerminalSSH(for: activeServer.config)
                     } label: {
@@ -173,18 +134,6 @@ struct WorkspaceView: View {
                 searchText = ""
                 navigate(to: added.id, gpuIndex: nil)
                 toast = ToastMessage("Added \(added.displayName)")
-            }
-        }
-        .sheet(item: $launchJobContext) { context in
-            LaunchNohupJobSheet(
-                store: store,
-                snapshot: context.snapshot,
-                initialGPUIndexes: context.initialGPUIndexes,
-                templateJob: context.templateJob,
-                projectDraft: context.projectDraft
-            ) { record in
-                let label = record.pid.map { "Started \(record.name) (PID \($0))" } ?? "Started \(record.name)"
-                toast = ToastMessage(label)
             }
         }
         .sheet(item: $logViewerContext) { context in
@@ -358,8 +307,6 @@ struct WorkspaceView: View {
                         store: store,
                         projects: projects,
                         searchText: projectSearchText,
-                        selectedGPUIDs: projectSelectedGPUIDs,
-                        onNewRun: { draft in openProjectRun(draft) },
                         onViewJobLog: { snapshot, job in
                             logViewerContext = LogViewerContext(snapshot: snapshot, job: job)
                         },
@@ -385,13 +332,6 @@ struct WorkspaceView: View {
                             highlightedGPUIndexes: highlightedGPUIndexes,
                             onCopy: showToast,
                             onMessage: showMessage,
-                            onLaunchJob: { gpus, template in
-                                launchJobContext = LaunchJobContext(
-                                    snapshot: snapshot,
-                                    initialGPUIndexes: gpus,
-                                    templateJob: template
-                                )
-                            },
                             onViewJobLog: { job in
                                 logViewerContext = LogViewerContext(snapshot: snapshot, job: job)
                             },
@@ -493,13 +433,6 @@ struct WorkspaceView: View {
                     onRefresh: {
                         Task { await store.refresh(serverID: snapshot.id) }
                     },
-                    onLaunchJob: { gpus in
-                        launchJobContext = LaunchJobContext(
-                            snapshot: snapshot,
-                            initialGPUIndexes: gpus,
-                            templateJob: nil
-                        )
-                    },
                     onViewJobLog: { job in
                         logViewerContext = LogViewerContext(snapshot: snapshot, job: job)
                     },
@@ -590,16 +523,6 @@ struct WorkspaceView: View {
         return Set(snapshot.gpus.map(\.cudaDeviceIdentifier))
     }
 
-    /// Snapshot a project run would target; `nil` while no project is open, directory failed to load, or GPU data is unusable.
-    private var projectRunSnapshot: ServerSnapshot? {
-        guard projects.isProjectDirectoryReadable,
-              let id = projects.activeServerID,
-              let snapshot = store.snapshots.first(where: { $0.id == id }),
-              snapshot.config.isEnabled, !snapshot.isStale, snapshot.lastSample != nil
-        else { return nil }
-        return snapshot
-    }
-
     private func openProjects(serverID: UUID?) {
         if let serverID {
             projects.activate(serverID: serverID)
@@ -615,30 +538,6 @@ struct WorkspaceView: View {
         } else if store.servers.count == 1, let only = store.servers.first {
             projects.activate(serverID: only.id)
         }
-    }
-
-    private func openProjectRun(_ draft: ProjectRunDraft? = nil) {
-        guard let draft = draft ?? projects.makeRunDraft() else { return }
-        guard let snapshot = store.snapshots.first(where: { $0.id == draft.serverID }) else {
-            toast = ToastMessage("That host is no longer configured")
-            return
-        }
-        guard !snapshot.isStale, snapshot.lastSample != nil else {
-            toast = ToastMessage("GPU data for \(snapshot.config.displayName) is outdated; refresh before starting a run")
-            return
-        }
-        let result = GPUDeviceSelection.reconcile(selectedIDs: projectSelectedGPUIDs, gpus: snapshot.gpus)
-        if result.didInvalidate {
-            projectSelectedGPUIDs = result.selectedIDs
-            toast = ToastMessage("GPU devices changed on \(snapshot.config.displayName); please select GPUs again")
-            return
-        }
-        launchJobContext = LaunchJobContext(
-            snapshot: snapshot,
-            initialGPUIndexes: result.matchedIndexes.isEmpty ? nil : result.matchedIndexes,
-            templateJob: nil,
-            projectDraft: draft
-        )
     }
 
     private func selectedGPU(in snapshot: ServerSnapshot) -> GPUInfo? {

@@ -317,35 +317,6 @@ struct RemotePathTests {
         #expect(RemotePath.display("/home/u", home: "/home/u") == "~")
         #expect(RemotePath.display("/home/u2", home: "/home/u") == "/home/u2")
     }
-
-    @Test("Script commands quote the relative path so names are never shell syntax")
-    func pythonCommands() {
-        let root = "/work/Syn-DiffC"
-        #expect(ProjectCommandBuilder.pythonCommand(scriptPath: root + "/scripts/train.py", projectRoot: root)
-            == "python -u './scripts/train.py'")
-        #expect(ProjectCommandBuilder.pythonCommand(scriptPath: root + "/my exp.py", projectRoot: root)
-            == "python -u './my exp.py'")
-        #expect(ProjectCommandBuilder.pythonCommand(scriptPath: root + "/it's.py", projectRoot: root)
-            == "python -u './it'\\''s.py'")
-        #expect(ProjectCommandBuilder.pythonCommand(scriptPath: root + "/$x;rm.py", projectRoot: root)
-            == "python -u './$x;rm.py'")
-        #expect(ProjectCommandBuilder.pythonCommand(scriptPath: root + "/-flag.py", projectRoot: root)
-            == "python -u './-flag.py'")
-        #expect(ProjectCommandBuilder.pythonCommand(scriptPath: "/work/Syn-DiffC2/train.py", projectRoot: root) == nil)
-        #expect(ProjectCommandBuilder.pythonCommand(scriptPath: root, projectRoot: root) == nil)
-    }
-
-    @Test("Quoted script command runs the intended file through the shell")
-    func quotedCommandExecutes() throws {
-        let dir = try workspaceTestDirectory()
-        defer { removeTree(dir) }
-        let name = "it's $HOME; echo pwned.sh"
-        try "printf 'ran:%s\\n' \"$1\"\n".write(to: dir.appendingPathComponent(name), atomically: true, encoding: .utf8)
-        let command = try #require(ProjectCommandBuilder.pythonCommand(scriptPath: realPath(dir) + "/" + name, projectRoot: realPath(dir)))
-        let shellCommand = command.replacingOccurrences(of: "python -u ", with: "sh ") + " ok"
-        let run = runWorkspaceSh(shellCommand, home: dir.path, cwd: dir.path)
-        #expect(run.stdout == "ran:ok\n")
-    }
 }
 
 // MARK: - ProjectStore
@@ -652,8 +623,8 @@ struct ProjectStoreTests {
         #expect(store.rows(filter: "nothing-matches").isEmpty)
     }
 
-    @Test("Project root, nested script and outside files produce the right run draft")
-    func runDraft() async throws {
+    @Test("Project selection tracks nested scripts and outside files")
+    func projectScriptSelection() async throws {
         let store = ProjectStore(reader: seededReader(), userDefaults: makeDefaults())
         store.reconcile(servers: [serverA])
         store.activate(serverID: serverA.id)
@@ -662,18 +633,15 @@ struct ProjectStoreTests {
         store.openProject(project)
         try await waitUntil { store.node(for: project)?.hasLoaded == true }
         #expect(store.projectTrainEntryPath == project + "/train.py")
-        #expect(store.makeRunDraft() == ProjectRunDraft(serverID: serverA.id, workingDirectory: project, command: ""))
 
         store.expand(project + "/scripts")
         store.select(path: project + "/scripts/train.py", kind: .file)
+        #expect(store.selectedScriptPath == project + "/scripts/train.py")
         #expect(store.projectRoot == project)
-        #expect(store.makeRunDraft()?.command == "python -u './scripts/train.py'")
-        #expect(store.makeRunDraft()?.workingDirectory == project)
 
         store.select(path: "/home/u/projects/other/x.py", kind: .file)
         #expect(store.selectionIsOutsideProject)
         #expect(store.selectedScriptPath == nil)
-        #expect(store.makeRunDraft()?.command == "")
 
         store.activate(serverID: serverA.id)
         #expect(store.projectRoot == project)
@@ -878,17 +846,17 @@ struct ProjectStoreTests {
         store.openFavorite(FavoriteProject(path: "/data/exp"))
         try await waitUntil { store.treeRootPath == "/data/exp" }
         #expect(store.projectRoot == "/data/exp")
-        #expect(store.makeRunDraft()?.workingDirectory == "/data/exp")
+        #expect(store.isProjectDirectoryReadable)
 
         store.returnToBrowseRoot()
         #expect(store.projectRoot == nil)
-        #expect(store.makeRunDraft() == nil)
+        #expect(!store.isProjectDirectoryReadable)
         try await waitUntil { store.treeRootPath == "/home/u/projects" }
         #expect(store.projectRoot == nil)
     }
 
-    @Test("Broken external favorite does not activate projectRoot or allow launching")
-    func brokenFavoriteCannotLaunch() async throws {
+    @Test("Broken external favorite does not activate projectRoot")
+    func brokenFavoriteKeepsProjectInactive() async throws {
         let reader = seededReader()
         let store = ProjectStore(reader: reader, userDefaults: makeDefaults())
         store.reconcile(servers: [serverA])
@@ -902,7 +870,7 @@ struct ProjectStoreTests {
         #expect(store.invalidFavoritePaths.contains("/data/deleted-project"))
         #expect(store.projectRoot == nil)
         #expect(!store.isProjectDirectoryReadable)
-        #expect(store.makeRunDraft() == nil)
+        #expect(!store.isProjectDirectoryReadable)
     }
 
     @Test("Rapid collapse and re-expand immediately reloads directory instead of staying blank")
@@ -970,8 +938,8 @@ struct ProjectStoreTests {
         #expect(result.matchedIndexes.isEmpty)
     }
 
-    @Test("Project cannot launch while loading or after its directory is deleted")
-    func unverifiedOrDeletedProjectCannotLaunch() async throws {
+    @Test("Project is unreadable while loading or after its directory is deleted")
+    func unverifiedOrDeletedProjectIsUnreadable() async throws {
         let reader = seededReader()
         let project = "/home/u/projects/Syn-DiffC"
         reader.setDelay(host: "lab-a", path: project, .milliseconds(150))
@@ -980,24 +948,24 @@ struct ProjectStoreTests {
         store.activate(serverID: serverA.id)
         try await waitUntil { store.treeRootPath == "/home/u" }
 
-        // While initial listing is still in flight, launching is blocked.
+        // While initial listing is still in flight, the project is unreadable.
         store.openProject(project)
         #expect(store.projectRoot == project)
         #expect(!store.isProjectDirectoryReadable)
-        #expect(store.makeRunDraft() == nil)
+        #expect(!store.isProjectDirectoryReadable)
 
-        // Once loaded, launching becomes allowed.
+        // Once loaded, the project is readable.
         try await waitUntil { store.node(for: project)?.hasLoaded == true }
         #expect(store.isProjectDirectoryReadable)
-        #expect(store.makeRunDraft()?.workingDirectory == project)
+        #expect(store.isProjectDirectoryReadable)
 
-        // If the directory is later deleted and reloaded, launching is blocked again even though stale entries remain.
+        // If the directory is later deleted and reloaded, the project is unreadable again even though stale entries remain.
         reader.setDelay(host: "lab-a", path: project, .milliseconds(1))
         reader.setFailure(host: "lab-a", path: project, .pathNotFound(project))
         store.reload(project)
         try await waitUntil { store.node(for: project)?.error == .pathNotFound(project) }
         #expect(!store.isProjectDirectoryReadable)
-        #expect(store.makeRunDraft() == nil)
+        #expect(!store.isProjectDirectoryReadable)
     }
 
     @Test("Retrying a failed external favorite activates the project upon recovery")
@@ -1013,7 +981,7 @@ struct ProjectStoreTests {
         store.openFavorite(FavoriteProject(path: "/data/exp"))
         try await waitUntil { store.rootError == .remoteFailure("Connection timed out") }
         #expect(store.projectRoot == nil)
-        #expect(store.makeRunDraft() == nil)
+        #expect(!store.isProjectDirectoryReadable)
 
         // Recover remote directory and click Retry (refresh).
         reader.setFailure(host: "lab-a", path: "/data/exp", nil)
@@ -1022,7 +990,7 @@ struct ProjectStoreTests {
         try await waitUntil { store.treeRootPath == "/data/exp" }
         #expect(store.projectRoot == "/data/exp")
         #expect(store.isProjectDirectoryReadable)
-        #expect(store.makeRunDraft()?.workingDirectory == "/data/exp")
+        #expect(store.isProjectDirectoryReadable)
     }
 
     @Test("Re-expanding a collapsed parent resumes loading for visible unloaded descendants")
@@ -1092,7 +1060,7 @@ struct ProjectStoreTests {
 
         #expect(store.node(for: activeProject)?.hasLoaded == true)
         #expect(store.isProjectDirectoryReadable)
-        #expect(store.makeRunDraft()?.workingDirectory == activeProject)
+        #expect(store.isProjectDirectoryReadable)
     }
 
     @Test("Manual refresh also reloads an unexpanded active project")
@@ -1113,7 +1081,7 @@ struct ProjectStoreTests {
 
         try await waitUntil { store.node(for: project)?.hasLoaded == true }
         #expect(store.isProjectDirectoryReadable)
-        #expect(store.makeRunDraft()?.workingDirectory == project)
+        #expect(store.isProjectDirectoryReadable)
     }
 
     @Test("Cancelling all requests clears stale isLoadingMore so pagination can resume")
@@ -1160,12 +1128,6 @@ struct ProjectStoreTests {
         #expect((try? RemotePath.validateExactPath("/home/user/experiment ").get()) == "/home/user/experiment ")
         #expect((try? RemotePath.validateExactPath("/home/user/experiment").get()) == "/home/user/experiment")
         #expect((try? RemotePath.validateExactPath("   ").get()) == nil)
-
-        let reqWithSpace = RemoteJobRequest(workingDirectory: "/home/user/experiment ", command: "python train.py")
-        #expect(reqWithSpace.workingDirectory == "/home/user/experiment ")
-
-        let reqBlank = RemoteJobRequest(workingDirectory: "   ", command: "python train.py")
-        #expect(reqBlank.workingDirectory == "")
 
         let suite = "tensorbar.tests.trailingspace.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
